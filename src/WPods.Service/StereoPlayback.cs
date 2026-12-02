@@ -9,6 +9,9 @@ internal sealed class StereoPlayback(HciProxy hci) : IDisposable
     private IStereoPacketizer? _encoder;
     private long _queued;
     private long _dropped;
+    private int _desiredAvrcpVolume = -1;
+    private int _lastSentAvrcpVolume = -1;
+    private long _lastAvrcpSentAt;
 
     public void Dispose() => _playingChanged.Dispose();
 
@@ -42,7 +45,14 @@ internal sealed class StereoPlayback(HciProxy hci) : IDisposable
                 using var stopWithUsb = CancellationTokenSource.CreateLinkedTokenSource(stop);
                 using var disposeOnStop = stopWithUsb.Token.Register(client.Dispose);
                 using var playback = new StereoPlayback(hci);
-                var usb = new StereoProbe(playback.OnPcm, message => Log.Info("stereo", message), _ => playback.SignalPlayingChanged(), deviceName, address);
+                var usb = new StereoProbe(
+                    playback.OnPcm,
+                    message => Log.Info("stereo", message),
+                    _ => playback.SignalPlayingChanged(),
+                    deviceName,
+                    address,
+                    (muted, vol) => playback.OnVolumeChanged(address, StereoProbe.VolumeToAvrcp(muted, vol)),
+                    () => hci.IsStereoHardwareVolumeActive(address));
                 Log.Info("stereo", $"virtual USB stereo endpoint attached on port {port}");
                 Task bluetooth = playback.ServeBluetoothAsync(usb, address, stopWithUsb.Token);
                 try
@@ -87,6 +97,7 @@ internal sealed class StereoPlayback(HciProxy hci) : IDisposable
                     lastFailure = null;
                     continue;
                 }
+                FlushPendingHardwareVolume(address);
                 await _playingChanged.WaitAsync(500, stop).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested)
@@ -156,11 +167,13 @@ internal sealed class StereoPlayback(HciProxy hci) : IDisposable
                 _ => stream.Codec.ToString(),
             };
             Log.Info("stereo", $"AVDTP streaming ({codecLabel}, {sampleRate} Hz), MTU {media.PeerMtu}");
+            _ = SyncAvrcpOnStartAsync(address, usb, stop);
             try
             {
                 long idleSince = 0;
                 while (hci.CanWriteStereoMedia(media) && usb.SampleRate == sampleRate)
                 {
+                    FlushPendingHardwareVolume(address);
                     if (usb.Playing)
                     {
                         idleSince = 0;
@@ -177,7 +190,7 @@ internal sealed class StereoPlayback(HciProxy hci) : IDisposable
                             break;
                         }
                     }
-                    await _playingChanged.WaitAsync(200, stop).ConfigureAwait(false);
+                    await _playingChanged.WaitAsync(50, stop).ConfigureAwait(false);
                 }
             }
             finally
@@ -208,6 +221,67 @@ internal sealed class StereoPlayback(HciProxy hci) : IDisposable
             {
                 hci.CloseStereoChannel(media, "Stereo playback stopped.");
                 hci.CloseStereoChannel(signaling, "Stereo playback stopped.");
+            }
+        }
+    }
+
+    private async Task SyncAvrcpOnStartAsync(ulong address, StereoProbe usb, CancellationToken stop)
+    {
+        try
+        {
+            await hci.EnsureStereoAvrcpAsync(address, stop).ConfigureAwait(false);
+            SyncHardwareVolume(address, usb.AvrcpVolume, force: true);
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested)
+        {
+        }
+    }
+
+    private void OnVolumeChanged(ulong address, byte avrcpVolume)
+    {
+        SyncHardwareVolume(address, avrcpVolume, force: false);
+        SignalPlayingChanged();
+    }
+
+    private void SyncHardwareVolume(ulong address, byte avrcpVolume, bool force)
+    {
+        bool sendNow = false;
+        lock (_gate)
+        {
+            _desiredAvrcpVolume = avrcpVolume;
+            long now = Environment.TickCount64;
+            if (force || (avrcpVolume != _lastSentAvrcpVolume && now - _lastAvrcpSentAt >= 40))
+            {
+                _lastAvrcpSentAt = now;
+                sendNow = true;
+            }
+        }
+        if (sendNow && hci.TrySetStereoHardwareVolume(address, avrcpVolume))
+        {
+            lock (_gate)
+            {
+                _lastSentAvrcpVolume = avrcpVolume;
+            }
+        }
+    }
+
+    private void FlushPendingHardwareVolume(ulong address)
+    {
+        int pending = -1;
+        lock (_gate)
+        {
+            if (_desiredAvrcpVolume >= 0 && _desiredAvrcpVolume != _lastSentAvrcpVolume
+                && Environment.TickCount64 - _lastAvrcpSentAt >= 40)
+            {
+                pending = _desiredAvrcpVolume;
+                _lastAvrcpSentAt = Environment.TickCount64;
+            }
+        }
+        if (pending >= 0 && hci.TrySetStereoHardwareVolume(address, (byte)pending))
+        {
+            lock (_gate)
+            {
+                _lastSentAvrcpVolume = pending;
             }
         }
     }

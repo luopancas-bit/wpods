@@ -394,6 +394,161 @@ internal sealed partial class HciProxy
         }
     }
 
+    internal static byte[] BuildAvrcpSetAbsoluteVolume(byte label, byte volume) =>
+    [
+        (byte)((label & 0x0F) << 4), // AVCTP: transaction label, single packet (0), command (0), IPID (0).
+        0x11, 0x0E,                  // Profile ID: AVRCP (0x110E).
+        0x00,                        // AV/C Ctype: CONTROL.
+        0x48,                        // Subunit Type: PANEL (0x09 << 3) | Subunit ID: 0.
+        0x00,                        // Opcode: VENDOR DEPENDENT.
+        0x00, 0x19, 0x58,            // Company ID: Bluetooth SIG (0x001958).
+        0x50,                        // PDU ID: SetAbsoluteVolume.
+        0x00,                        // Packet Type: Single.
+        0x00, 0x01,                  // Parameter Length: 1.
+        (byte)(volume & 0x7F),       // Absolute Volume: 0x00..0x7F.
+    ];
+
+    internal async Task EnsureStereoAvrcpAsync(ulong address, CancellationToken token)
+    {
+        Link link;
+        StereoL2capChannel channel;
+        lock (_gate)
+        {
+            if (_send is null)
+            {
+                return;
+            }
+            link = _links.Values.FirstOrDefault(l => l.Address == address && !l.Le && l.Encrypted)!;
+            if (link is null || link.AvrcpRemoteCid != 0 || link.OwnAvrcpOpening || link.OwnAvrcp is not null)
+            {
+                return;
+            }
+            ushort local;
+            do { local = NextCidLocked(); }
+            while (link.StereoChannels.ContainsKey(local) || local == link.Aap?.LocalCid || local == link.Decline?.LocalCid);
+            channel = new StereoL2capChannel(link, local);
+            link.OwnAvrcp = channel;
+            link.OwnAvrcpOpening = true;
+            SignalLocked(link, null, 2, Cids(AvctpPsm, local), local);
+        }
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+            timeout.CancelAfter(TimeSpan.FromSeconds(3));
+            await channel.Opened.Task.WaitAsync(timeout.Token).ConfigureAwait(false);
+            lock (_gate)
+            {
+                if (link.OwnAvrcp == channel && _links.GetValueOrDefault(link.Handle) == link)
+                {
+                    link.AvrcpLocalCid = channel.LocalCid;
+                    link.AvrcpRemoteCid = channel.RemoteCid;
+                    link.AvrcpPendingLabel = -1;
+                    link.AvrcpVolumeAccepted = false;
+                    Log.Info("stereo", $"{link.Address:X12}: own AVRCP channel open (local 0x{channel.LocalCid:X4}, remote 0x{channel.RemoteCid:X4})");
+                }
+            }
+        }
+        catch (Exception e) when (e is IOException or TimeoutException or OperationCanceledException)
+        {
+            lock (_gate)
+            {
+                DropStereoChannelLocked(channel, "Own AVRCP open did not complete.", notifyPeer: true);
+            }
+            if (!token.IsCancellationRequested)
+            {
+                Log.Info("stereo", $"AVRCP channel unavailable ({e.Message}); using software volume");
+            }
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                link.OwnAvrcpOpening = false;
+            }
+        }
+    }
+
+    internal bool TrySetStereoHardwareVolume(ulong address, byte volume)
+    {
+        lock (_gate)
+        {
+            if (_send is null)
+            {
+                return false;
+            }
+            Link? link = _links.Values.FirstOrDefault(l => l.Address == address && !l.Le && l.Encrypted);
+            if (link is null || link.AvrcpRemoteCid == 0)
+            {
+                return false;
+            }
+            byte label = link.NextAvrcpLabel;
+            link.NextAvrcpLabel = (byte)(12 + ((label + 1) & 3));
+            link.AvrcpPendingLabel = label;
+            try
+            {
+                SendL2capLocked(link, link.AvrcpRemoteCid, BuildAvrcpSetAbsoluteVolume(label, volume));
+                return true;
+            }
+            catch (InvalidOperationException)
+            {
+                link.AvrcpPendingLabel = -1;
+                return false;
+            }
+        }
+    }
+
+    internal bool IsStereoHardwareVolumeActive(ulong address)
+    {
+        lock (_gate)
+        {
+            Link? link = _links.Values.FirstOrDefault(l => l.Address == address && !l.Le && l.Encrypted);
+            return link is not null && link.AvrcpRemoteCid != 0 && link.AvrcpVolumeAccepted;
+        }
+    }
+
+    private static void NoteAvrcpChannelLocked(Link link, ushort local, ushort remote)
+    {
+        link.AvrcpLocalCid = local;
+        link.AvrcpRemoteCid = remote;
+        link.AvrcpPendingLabel = -1;
+        link.AvrcpVolumeAccepted = false;
+        Log.Info("stereo", $"{link.Address:X12}: AVRCP channel 0x{local:X4}/0x{remote:X4}");
+    }
+
+    private static void ClearAvrcpChannelIfMatchingLocked(Link link, ushort cid1, ushort cid2)
+    {
+        if (link.AvrcpLocalCid != 0 && (cid1 == link.AvrcpLocalCid || cid2 == link.AvrcpLocalCid
+            || cid1 == link.AvrcpRemoteCid || cid2 == link.AvrcpRemoteCid))
+        {
+            link.AvrcpLocalCid = 0;
+            link.AvrcpRemoteCid = 0;
+            link.AvrcpPendingLabel = -1;
+            link.AvrcpVolumeAccepted = false;
+        }
+    }
+
+    private static bool IsOwnAvrcpAnswer(Link link, ushort cid, ReadOnlySpan<byte> l2data) =>
+        link.AvrcpPendingLabel >= 0 && link.AvrcpLocalCid != 0 && cid == link.AvrcpLocalCid
+        && l2data.Length >= 10
+        && (l2data[0] >> 4) == link.AvrcpPendingLabel
+        && (l2data[0] & 0x02) != 0
+        && l2data[1] == 0x11 && l2data[2] == 0x0E
+        && l2data[9] == 0x50;
+
+    private static void OnOwnAvrcpAnswerLocked(Link link, ReadOnlySpan<byte> l2data)
+    {
+        link.AvrcpPendingLabel = -1;
+        byte ctype = (byte)(l2data[3] & 0x0F);
+        bool accepted = ctype == 0x09;
+        bool was = link.AvrcpVolumeAccepted;
+        link.AvrcpVolumeAccepted = accepted;
+        byte actual = l2data.Length >= 14 ? (byte)(l2data[13] & 0x7F) : (byte)0;
+        if (accepted != was || !accepted)
+        {
+            Log.Info("stereo", $"{link.Address:X12}: AVRCP SetAbsoluteVolume {(accepted ? $"accepted ({actual}/127)" : $"rejected (ctype 0x{ctype:X2})")}");
+        }
+    }
+
     /// <summary>Open one WPods-owned AVDTP channel on an encrypted, exclusively owned link.</summary>
     private async Task<StereoL2capChannel> OpenStereoChannelAsync(Link link, CancellationToken token)
     {
@@ -413,7 +568,7 @@ internal sealed partial class HciProxy
 
             ushort local;
             do { local = NextCidLocked(); }
-            while (link.StereoChannels.ContainsKey(local) || local == link.Aap?.LocalCid || local == link.Decline?.LocalCid);
+            while (link.StereoChannels.ContainsKey(local) || local == link.Aap?.LocalCid || local == link.Decline?.LocalCid || local == link.OwnAvrcp?.LocalCid);
             channel = new StereoL2capChannel(link, local);
             link.StereoChannels.Add(local, channel);
             SignalLocked(link, null, 2, Cids(AvdtpPsm, local), local);
@@ -498,6 +653,29 @@ internal sealed partial class HciProxy
     private void DropStereoChannelLocked(StereoL2capChannel channel, string reason, bool notifyPeer)
     {
         Link link = channel.Link;
+        if (link.OwnAvrcp == channel)
+        {
+            link.OwnAvrcp = null;
+            if (link.AvrcpLocalCid == channel.LocalCid)
+            {
+                link.AvrcpLocalCid = 0;
+                link.AvrcpRemoteCid = 0;
+                link.AvrcpPendingLabel = -1;
+                link.AvrcpVolumeAccepted = false;
+            }
+            if (notifyPeer && channel.RemoteCid != 0 && _links.GetValueOrDefault(link.Handle) == link)
+            {
+                try
+                {
+                    SignalLocked(link, null, 6, Cids(channel.RemoteCid, channel.LocalCid));
+                }
+                catch (InvalidOperationException)
+                {
+                }
+            }
+            channel.End(reason);
+            return;
+        }
         if (link.StereoChannels.GetValueOrDefault(channel.LocalCid) != channel)
         {
             return;
@@ -533,7 +711,7 @@ internal sealed partial class HciProxy
 
     private bool HandleStereoSignalingLocked(Link link, byte code, byte id, ReadOnlySpan<byte> data)
     {
-        if (link.StereoChannels.Count == 0)
+        if (link.StereoChannels.Count == 0 && link.OwnAvrcp is null)
         {
             return false;
         }
@@ -544,7 +722,14 @@ internal sealed partial class HciProxy
             : link.Ids.TryGetValue(id, out Request pending) ? pending.Cid : (ushort)0;
         if (!link.StereoChannels.TryGetValue(local, out StereoL2capChannel? channel))
         {
-            return false;
+            if (link.OwnAvrcp is { } avrcp && avrcp.LocalCid == local)
+            {
+                channel = avrcp;
+            }
+            else
+            {
+                return false;
+            }
         }
 
         switch (code)

@@ -24,14 +24,31 @@ byte[] MakeSinePcm(int frames, int sampleRate)
     return pcm;
 }
 
-Run("UAC1 descriptor length and fixed 48 kHz format", () =>
+Run("UAC1 descriptor length, Feature Unit, and fixed 48 kHz format", () =>
 {
     ushort totalLen = BinaryPrimitives.ReadUInt16LittleEndian(StereoProbe.Config.AsSpan(2));
-    if (totalLen != StereoProbe.Config.Length)
-        throw new Exception($"wTotalLength {totalLen} != Config.Length {StereoProbe.Config.Length}");
+    if (totalLen != StereoProbe.Config.Length || totalLen != 110)
+        throw new Exception($"wTotalLength {totalLen} != Config.Length {StereoProbe.Config.Length} (expected 110)");
     var probe = new StereoProbe(deviceName: "py");
     if (probe.SampleRate != 48000)
         throw new Exception($"Expected 48000 Hz, got {probe.SampleRate}");
+});
+
+Run("UAC1 volume mapping and AVRCP SetAbsoluteVolume packet encoding", () =>
+{
+    if (StereoProbe.VolumeToAvrcp(true, 0) != 0)
+        throw new Exception("Muted must map to AVRCP 0");
+    if (StereoProbe.VolumeToAvrcp(false, 0) != 127)
+        throw new Exception("0 dB must map to AVRCP 127");
+    if (StereoProbe.VolumeToAvrcp(false, StereoProbe.MinVolume) != 0)
+        throw new Exception("MinVolume must map to AVRCP 0");
+    byte mid = StereoProbe.VolumeToAvrcp(false, -32 * 256);
+    if (mid is < 62 or > 65)
+        throw new Exception($"-32 dB mapped to unexpected AVRCP value {mid}");
+    byte[] pkt = HciProxy.BuildAvrcpSetAbsoluteVolume(12, 127);
+    byte[] expected = [0xC0, 0x11, 0x0E, 0x00, 0x48, 0x00, 0x00, 0x19, 0x58, 0x50, 0x00, 0x00, 0x01, 0x7F];
+    if (!pkt.AsSpan().SequenceEqual(expected))
+        throw new Exception($"Unexpected AVRCP packet: {Convert.ToHexString(pkt)}");
 });
 
 Run("AAC-LC 48 kHz 256 kbps LATM framing and RTP progression", () =>

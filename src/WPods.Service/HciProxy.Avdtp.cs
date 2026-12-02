@@ -11,6 +11,7 @@ namespace WPods.Service;
 /// </summary>
 internal sealed partial class HciProxy
 {
+    private const ushort AvctpPsm = 0x0017;
     private const ushort AvdtpPsm = 0x0019;
     private const byte AvdtpOpen = 0x06;
     private const byte AvdtpStart = 0x07;
@@ -129,11 +130,24 @@ internal sealed partial class HciProxy
                 YieldStereoToWindowsLocked(link);
                 link.AvdtpRequests[id] = BinaryPrimitives.ReadUInt16LittleEndian(d[2..]);
             }
+            else if (code == 0x02 && d.Length >= 4 && BinaryPrimitives.ReadUInt16LittleEndian(d) == AvctpPsm)
+            {
+                link.AvrcpRequests[id] = BinaryPrimitives.ReadUInt16LittleEndian(d[2..]);
+            }
             else if (code == 0x03 && d.Length >= 8 && BinaryPrimitives.ReadUInt16LittleEndian(d[4..]) == 0
                 && link.AvdtpIncoming.Remove(BinaryPrimitives.ReadUInt16LittleEndian(d[2..])))
             {
                 // Windows accepted the AirPods' AVDTP channel: DCID is Windows' end, SCID theirs.
                 AddAvdtpChannel(link, BinaryPrimitives.ReadUInt16LittleEndian(d), BinaryPrimitives.ReadUInt16LittleEndian(d[2..]));
+            }
+            else if (code == 0x03 && d.Length >= 8 && BinaryPrimitives.ReadUInt16LittleEndian(d[4..]) == 0
+                && link.AvrcpIncoming.Remove(BinaryPrimitives.ReadUInt16LittleEndian(d[2..])))
+            {
+                NoteAvrcpChannelLocked(link, BinaryPrimitives.ReadUInt16LittleEndian(d), BinaryPrimitives.ReadUInt16LittleEndian(d[2..]));
+            }
+            else if (code is 0x06 or 0x07 && d.Length >= 4)
+            {
+                ClearAvrcpChannelIfMatchingLocked(link, BinaryPrimitives.ReadUInt16LittleEndian(d), BinaryPrimitives.ReadUInt16LittleEndian(d[2..]));
             }
             at += 4 + length;
         }
@@ -173,6 +187,27 @@ internal sealed partial class HciProxy
             {
                 YieldStereoToWindowsLocked(link);
                 link.AvdtpIncoming.Add(BinaryPrimitives.ReadUInt16LittleEndian(d[2..]));
+            }
+            else if (code == 0x03 && d.Length >= 6 && link.AvrcpRequests.TryGetValue(id, out ushort avrcpLocal))
+            {
+                ushort result = BinaryPrimitives.ReadUInt16LittleEndian(d[4..]);
+                if (result != 1)
+                {
+                    link.AvrcpRequests.Remove(id);
+                }
+                if (result == 0)
+                {
+                    NoteAvrcpChannelLocked(link, avrcpLocal, BinaryPrimitives.ReadUInt16LittleEndian(d));
+                }
+            }
+            else if (code == 0x02 && BinaryPrimitives.ReadUInt16LittleEndian(d) == AvctpPsm)
+            {
+                link.AvrcpIncoming.Add(BinaryPrimitives.ReadUInt16LittleEndian(d[2..]));
+            }
+            else if (code is 0x06 or 0x07 && d.Length >= 4)
+            {
+                ClearAvrcpChannelIfMatchingLocked(link, BinaryPrimitives.ReadUInt16LittleEndian(d), BinaryPrimitives.ReadUInt16LittleEndian(d[2..]));
+                NoteInboundRfcommLocked(link, code, id, d);
             }
             else
             {

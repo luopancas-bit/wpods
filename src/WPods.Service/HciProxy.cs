@@ -435,9 +435,11 @@ internal sealed partial class HciProxy
                     ushort cid = BinaryPrimitives.ReadUInt16LittleEndian(head[6..]);
                     link.InboundOurs = (link.Aap is { } ch && cid == ch.LocalCid) || (link.Decline is { } decline && cid == decline.LocalCid)
                         || link.StereoChannels.ContainsKey(cid)
+                        || (link.OwnAvrcp is { } ownAvrcp && cid == ownAvrcp.LocalCid)
                         || (cid == 0x0001 && SignalingIsOursLocked(link, head[8..]))
                         || (cid == 0x0001 && (OwnsStereo(link) || link.Aap is not null || link.Decline is not null || link.Ids.Count > 0) && HasSeveralCommands(head))
-                        || IsOwnAvdtpAnswer(link, cid, head[8..]);
+                        || IsOwnAvdtpAnswer(link, cid, head[8..])
+                        || IsOwnAvrcpAnswer(link, cid, head[8..]);
                     if (cid == 0x0001 && !link.InboundOurs)
                     {
                         NoteInboundSignalingLocked(link, head[8..]);
@@ -1303,7 +1305,7 @@ internal sealed partial class HciProxy
         }
         ushort dcid = BinaryPrimitives.ReadUInt16LittleEndian(sig[4..]);
         return (link.Aap is { } ch && dcid == ch.LocalCid) || (link.Decline is { } decline && dcid == decline.LocalCid)
-            || link.StereoChannels.ContainsKey(dcid);
+            || link.StereoChannels.ContainsKey(dcid) || (link.OwnAvrcp is { } avrcp && dcid == avrcp.LocalCid);
     }
 
     // Windows answers an RFCOMM channel from the AirPods while their Hands-Free service is off, but never their first
@@ -1409,6 +1411,14 @@ internal sealed partial class HciProxy
         else if (link.Avdtp is { } avdtp && cid == avdtp.SignalLocal)
         {
             OnOwnAvdtpAnswerLocked(link, pdu.AsSpan(4));
+        }
+        else if (IsOwnAvrcpAnswer(link, cid, pdu.AsSpan(4)))
+        {
+            OnOwnAvrcpAnswerLocked(link, pdu.AsSpan(4));
+        }
+        else if (link.OwnAvrcp is { } ownAvrcp && cid == ownAvrcp.LocalCid)
+        {
+            // Ignore unsolicited AVCTP queries on our volume-only AVRCP channel.
         }
         else
         {
@@ -1963,6 +1973,16 @@ internal sealed partial class HciProxy
         public StereoL2capChannel? StereoMedia;
         public readonly List<RetiringStereoChannel> RetiringStereo = [];
         public byte NextStereoWindowsId = 0x80;
+        /// <summary>Windows' or WPods' AVRCP/AVCTP channel (PSM 0x0017) on this link, used for SetAbsoluteVolume.</summary>
+        public StereoL2capChannel? OwnAvrcp;
+        public bool OwnAvrcpOpening;
+        public ushort AvrcpLocalCid;
+        public ushort AvrcpRemoteCid;
+        public readonly Dictionary<byte, ushort> AvrcpRequests = [];
+        public readonly HashSet<ushort> AvrcpIncoming = [];
+        public int AvrcpPendingLabel = -1;
+        public byte NextAvrcpLabel = 12;
+        public bool AvrcpVolumeAccepted;
         /// <summary>The A2DP stream is held for our voice link; the rest of a dropped media PDU is dropped too.</summary>
         public bool A2dpHeld;
         /// <summary>The hold only restarts the stream after the AirPods' mic stopped: released once SUSPEND is done.</summary>

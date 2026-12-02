@@ -1,21 +1,27 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 
 namespace WPods.Service;
 
-/// <summary>UAC1 48 kHz 16-bit stereo render endpoint over USB/IP.</summary>
+/// <summary>UAC1 48 kHz 16-bit stereo render endpoint over USB/IP with Feature Unit volume/mute.</summary>
 internal sealed class StereoProbe(
     Action<ReadOnlySpan<byte>>? onPcm = null,
     Action<string>? log = null,
     Action<bool>? onPlayingChanged = null,
     string? deviceName = null,
-    ulong address = 0)
+    ulong address = 0,
+    Action<bool, short>? onVolumeChanged = null,
+    Func<bool>? isHardwareVolumeActive = null)
 {
     private const int FrameBytes = 4;
     private const int PacketBytes = 192; // 48 stereo frames per millisecond, signed 16-bit PCM.
     private const int PacketLimit = 1024;
     private const int TransferLimit = PacketBytes * PacketLimit;
+    internal const short MinVolume = -64 * 256; // -64.0 dB
+    internal const short MaxVolume = 0;         //   0.0 dB
+    internal const short ResVolume = 128;       //   0.5 dB
 
     internal static readonly byte[] Device =
     [
@@ -24,11 +30,12 @@ internal sealed class StereoProbe(
 
     internal static readonly byte[] Config =
     [
-        9, 2, 0x64, 0, 2, 1, 0, 0x80, 50,                    // Configuration (100 bytes).
+        9, 2, 0x6E, 0, 2, 1, 0, 0x80, 50,                    // Configuration (110 bytes).
         9, 4, 0, 0, 0, 1, 1, 0, 0,                           // AudioControl interface.
-        9, 0x24, 1, 0, 1, 30, 0, 1, 1,                      // UAC1 header and streaming interface reference.
-        12, 0x24, 2, 1, 1, 1, 0, 2, 3, 0, 0, 0,             // USB streaming input terminal, left and right.
-        9, 0x24, 3, 2, 1, 3, 0, 1, 4,                       // Speaker output terminal, fed by terminal 1.
+        9, 0x24, 1, 0, 1, 40, 0, 1, 1,                      // UAC1 header (wTotalLength = 9+12+10+9 = 40) and AS interface 1.
+        12, 0x24, 2, 1, 1, 1, 0, 2, 3, 0, 0, 0,             // Input terminal 1: USB streaming, stereo L+R.
+        10, 0x24, 6, 2, 1, 1, 0x03, 0x00, 0x00, 0,          // Feature unit 2: source IT 1, master mute + volume.
+        9, 0x24, 3, 3, 1, 3, 0, 2, 4,                       // Output terminal 3: Speaker, fed by FU 2.
         9, 4, 1, 0, 0, 1, 2, 0, 0,                           // Zero-bandwidth alternate setting.
         9, 4, 1, 1, 1, 1, 2, 0, 0,                           // Playback alternate setting.
         7, 0x24, 1, 1, 1, 1, 0,                              // PCM, fed through USB streaming terminal 1.
@@ -49,8 +56,25 @@ internal sealed class StereoProbe(
     private byte _configuration;
     private byte _alternate;
     private volatile bool _playing;
+    private volatile bool _muted;
+    private short _volume = -16 * 256; // Default -16 dB until Windows sets its saved volume.
+    private volatile float _gain = MathF.Pow(10f, -16f / 20f);
     internal bool Playing => _playing;
     internal int SampleRate => 48000;
+    internal bool Muted => _muted;
+    internal short Volume => _volume;
+    internal byte AvrcpVolume => VolumeToAvrcp(_muted, _volume);
+
+    internal static byte VolumeToAvrcp(bool muted, short volume1_256Db)
+    {
+        if (muted || volume1_256Db <= MinVolume)
+        {
+            return 0;
+        }
+        int clamped = Math.Clamp((int)volume1_256Db, MinVolume, MaxVolume);
+        int avrcp = (int)Math.Round((clamped - MinVolume) * 127.0 / (MaxVolume - MinVolume));
+        return (byte)Math.Clamp(avrcp, 1, 127);
+    }
 
     private void SetPlaying(bool playing)
     {
@@ -93,7 +117,7 @@ internal sealed class StereoProbe(
                 stream.ReadExactly(data);
                 if (endpoint == 0 && !isIso)
                 {
-                    (byte[] reply, int status) = Control(header.AsSpan(40, 8));
+                    (byte[] reply, int status) = Control(header.AsSpan(40, 8), data);
                     if (_configuration != 1 || _alternate != 1)
                     {
                         due = 0;
@@ -148,6 +172,7 @@ internal sealed class StereoProbe(
     {
         var actual = new int[count];
         var status = new int[count];
+        Span<byte> scratch = stackalloc byte[PacketBytes];
         for (int i = 0; i < count; i++)
         {
             uint offset = UsbIp.U32(descriptors, 16 * i);
@@ -160,9 +185,39 @@ internal sealed class StereoProbe(
 
             actual[i] = (int)length;
             ReadOnlySpan<byte> pcm = data.AsSpan((int)offset, (int)length);
-            if (!pcm.IsEmpty)
+            if (!pcm.IsEmpty && onPcm is not null)
             {
-                onPcm?.Invoke(pcm);
+                bool muted = _muted;
+                bool hwVol = !muted && (isHardwareVolumeActive?.Invoke() ?? false);
+                if (muted)
+                {
+                    Span<byte> zeros = scratch[..pcm.Length];
+                    zeros.Clear();
+                    onPcm(zeros);
+                }
+                else if (hwVol)
+                {
+                    onPcm(pcm);
+                }
+                else
+                {
+                    float gain = _gain;
+                    if (gain >= 0.999f)
+                    {
+                        onPcm(pcm);
+                    }
+                    else
+                    {
+                        Span<byte> scaled = scratch[..pcm.Length];
+                        ReadOnlySpan<short> src = MemoryMarshal.Cast<byte, short>(pcm);
+                        Span<short> dst = MemoryMarshal.Cast<byte, short>(scaled);
+                        for (int s = 0; s < src.Length; s++)
+                        {
+                            dst[s] = (short)Math.Clamp((int)MathF.Round(src[s] * gain), short.MinValue, short.MaxValue);
+                        }
+                        onPcm(scaled);
+                    }
+                }
             }
         }
         return new IsoResult([], [], actual, status);
@@ -170,12 +225,42 @@ internal sealed class StereoProbe(
 
     private void WriteLog(string message) => log?.Invoke(message);
 
-    private (byte[] Reply, int Status) Control(ReadOnlySpan<byte> setup)
+    private (byte[] Reply, int Status) Control(ReadOnlySpan<byte> setup, ReadOnlySpan<byte> outData)
     {
         byte type = setup[0];
         byte request = setup[1];
         ushort value = BinaryPrimitives.ReadUInt16LittleEndian(setup[2..]);
         ushort index = BinaryPrimitives.ReadUInt16LittleEndian(setup[4..]);
+        if ((type & 0x60) == 0x20 && (type & 0x1F) == 0x01 && (index >> 8) == 2)
+        {
+            // UAC1 Feature Unit 2: master mute (selector 1) and volume -64..0 dB in 0.5 dB steps (selector 2).
+            int selector = value >> 8;
+            if (selector == 1)
+            {
+                if (request == 0x01 && outData.Length >= 1)
+                {
+                    _muted = outData[0] != 0;
+                    onVolumeChanged?.Invoke(_muted, _volume);
+                }
+                return request == 0x01 ? ([], 0) : ([_muted ? (byte)1 : (byte)0], 0);
+            }
+            if (selector == 2)
+            {
+                if (request == 0x01 && outData.Length >= 2)
+                {
+                    _volume = Math.Clamp(BinaryPrimitives.ReadInt16LittleEndian(outData), MinVolume, MaxVolume);
+                    _gain = _volume <= MinVolume ? 0f : MathF.Pow(10f, _volume / 256f / 20f);
+                    onVolumeChanged?.Invoke(_muted, _volume);
+                }
+                if (request == 0x01)
+                {
+                    return ([], 0);
+                }
+                short v = request switch { 0x81 => _volume, 0x82 => MinVolume, 0x83 => MaxVolume, 0x84 => ResVolume, _ => (short)0 };
+                return ([(byte)v, (byte)(v >> 8)], 0);
+            }
+            return ([], UsbIp.EPIPE);
+        }
         switch (type, request)
         {
             case (0x80, 6) when value == 0x0100:

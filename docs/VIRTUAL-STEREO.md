@@ -28,6 +28,9 @@ This document describes the features, bug fixes, tested hardware, and usage inst
   - Headsets that do not advertise AAC fall back automatically to **SBC Joint Stereo (`bitpool=53`)** (~357 kbps at 48 kHz, 2 frames / 251 bytes per packet, fitting a single 310-byte CSR8510 ACL buffer).
 - **Automatic Attach/Detach & Per-Device Serial**
   - `WPods Stereo, <AirPods name>` attaches automatically when the paired AirPods ACL link connects (with a per-device USB serial `WPODSSTEREO<MAC>` for independent Windows volume memory) and detaches immediately when the AirPods disconnect or are placed back in the case, allowing Windows to fall back to speakers/monitor automatically.
+- **Hardware Volume Sync (UAC1 Feature Unit + AVRCP Absolute Volume)**
+  - Exposes a UAC1 Feature Unit (master mute and `-64..0 dB` volume in `0.5 dB` steps) on `Speakers (WPods Stereo, <AirPods name>)` and maps Windows' volume slider in real time to Bluetooth **AVRCP `SetAbsoluteVolume` (`0..127`)** over `PSM 0x0017` (reusing Windows' AVCTP channel if open, or opening a dedicated WPods AVCTP channel otherwise).
+  - While AVRCP hardware volume is accepted by the headset, PCM is streamed at full digital unity gain for maximum dynamic range; if a headset does not support AVRCP Absolute Volume, the virtual device seamlessly falls back to software PCM attenuation.
 - **400 ms Idle Grace Period & Anti-Stutter Tuning**
   - Brief stream close/reopen events (track changes, short app switches, system chimes) keep the AVDTP stream open for 400 ms to avoid reconnect blackouts, while longer pauses cleanly close AVDTP so the headset decoder does not starve and mute.
   - Uses an 8-frame media queue, 200 ms packet deadline, `AboveNormal` stereo USB thread priority, and process-wide one-time `MFStartup` initialization.
