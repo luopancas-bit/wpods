@@ -449,12 +449,7 @@ internal static unsafe partial class RadioDriver
     public static List<string> OtherInstances(string instanceId)
     {
         var ids = new List<string>();
-        string device = instanceId[..instanceId.LastIndexOf('\\')];
-        int function = device.IndexOf("&MI_", StringComparison.OrdinalIgnoreCase);
-        if (function >= 0)
-        {
-            device = device[..function];
-        }
+        string device = DeviceId(instanceId);
         using RegistryKey? key = Registry.LocalMachine.OpenSubKey($@"{EnumKey}\{device}");
         foreach (string instance in key?.GetSubKeyNames() ?? [])
         {
@@ -465,6 +460,42 @@ internal static unsafe partial class RadioDriver
             }
         }
         return ids;
+    }
+
+    // USB\VID_xxxx&PID_yyyy of an instance, also of a combined device's function.
+    private static string DeviceId(string instanceId)
+    {
+        string device = instanceId[..instanceId.LastIndexOf('\\')];
+        int function = device.IndexOf("&MI_", StringComparison.OrdinalIgnoreCase);
+        return function >= 0 ? device[..function] : device;
+    }
+
+    /// <summary>
+    /// The problem code of the virtual adapter with <paramref name="serial"/> (or of one of its functions, when combined)
+    /// that Windows could not start; 0 when it runs or is not there yet.
+    /// </summary>
+    public static uint VirtualAdapterProblem(string instanceId, string serial)
+    {
+        if (CM_Locate_DevNode(out uint dev, $@"{DeviceId(instanceId)}\{serial}", 0) != 0)
+        {
+            return 0;
+        }
+        uint problem = Problem(dev);
+        if (problem == 0 && CM_Get_Child(out uint child, dev, 0) == 0)
+        {
+            do
+            {
+                if (GetInstanceId(child)?.Contains("&MI_", StringComparison.OrdinalIgnoreCase) ?? false)
+                {
+                    problem = Problem(child);
+                }
+            }
+            while (problem == 0 && CM_Get_Sibling(out child, child, 0) == 0);
+        }
+        // 14: waits for a restart of Windows (a new driver), 22: turned off in Device Manager.
+        return problem is 14 or 22 ? 0 : problem;
+
+        static uint Problem(uint node) => CM_Get_DevNode_Status(out _, out uint p, node, 0) == 0 ? p : 0;
     }
 
     /// <summary>Binds the in-box WinUSB driver. Returns whether Windows asked for a restart.</summary>

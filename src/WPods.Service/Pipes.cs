@@ -248,6 +248,7 @@ internal sealed class MicPipeServer(Engine engine)
             TrySend(pipe, engine.MicCapturing);
         }
         Log.Info("mic", "app connected");
+        engine.SetStereoAppConnected(true);
         try
         {
             var buffer = new byte[1 + 8 + Protocol.MaxPcm];
@@ -279,6 +280,7 @@ internal sealed class MicPipeServer(Engine engine)
                 }
             }
             Log.Info("mic", "app disconnected");
+            engine.SetStereoAppConnected(false);
         }
     }
 }

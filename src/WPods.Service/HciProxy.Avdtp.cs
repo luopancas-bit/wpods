@@ -6,7 +6,8 @@ namespace WPods.Service;
 /// HD voice: AirPods do not take Windows' A2DP stream and our voice link at once (a voice link setup times out while
 /// it streams). While our voice link is up, Windows' A2DP stream to the pair is held: suspended at the AirPods with our
 /// own AVDTP SUSPEND, Windows' media packets dropped (their buffers reported completed), and Windows' own START and
-/// SUSPEND answered here; afterwards the stream is started again if Windows still plays.
+/// SUSPEND answered here; afterwards the stream is started again if Windows still plays. The same hold restarts the
+/// stream after the AirPods' mic stops.
 /// </summary>
 internal sealed partial class HciProxy
 {
@@ -115,7 +116,7 @@ internal sealed partial class HciProxy
     }
 
     // L2CAP Connection Request / Response from Windows: which channels carry AVDTP (signaling first, then media).
-    private static void NoteWindowsSignalingLocked(Link link, ReadOnlySpan<byte> sig)
+    private void NoteWindowsSignalingLocked(Link link, ReadOnlySpan<byte> sig)
     {
         for (int at = 0; at + 4 <= sig.Length;)
         {
@@ -125,6 +126,7 @@ internal sealed partial class HciProxy
             ReadOnlySpan<byte> d = sig.Slice(at + 4, Math.Min(length, sig.Length - at - 4));
             if (code == 0x02 && d.Length >= 4 && BinaryPrimitives.ReadUInt16LittleEndian(d) == AvdtpPsm)
             {
+                YieldStereoToWindowsLocked(link);
                 link.AvdtpRequests[id] = BinaryPrimitives.ReadUInt16LittleEndian(d[2..]);
             }
             else if (code == 0x03 && d.Length >= 8 && BinaryPrimitives.ReadUInt16LittleEndian(d[4..]) == 0
@@ -137,42 +139,63 @@ internal sealed partial class HciProxy
         }
     }
 
-    /// <summary>Inbound L2CAP signaling for Windows (start of the PDU): the AirPods' side of AVDTP channels.</summary>
+    /// <summary>
+    /// Inbound L2CAP signaling for Windows (each command in the start of the PDU): the AirPods' side of AVDTP channels.
+    /// </summary>
     private void NoteInboundSignalingLocked(Link link, ReadOnlySpan<byte> sig)
     {
-        if (sig.Length < 8)
+        for (int at = 0; at + 8 <= sig.Length;)
         {
-            return;
-        }
-        byte code = sig[0];
-        byte id = sig[1];
-        ReadOnlySpan<byte> d = sig[4..];
-        if (code == 0x03 && link.AvdtpRequests.Remove(id, out ushort local))
-        {
-            // Connection Response to Windows' request: DCID is the AirPods' end (result checked by use).
-            AddAvdtpChannel(link, local, BinaryPrimitives.ReadUInt16LittleEndian(d));
-        }
-        else if (code == 0x02 && BinaryPrimitives.ReadUInt16LittleEndian(d) == AvdtpPsm)
-        {
-            link.AvdtpIncoming.Add(BinaryPrimitives.ReadUInt16LittleEndian(d[2..]));
-        }
-        else
-        {
-            NoteInboundRfcommLocked(link, code, id, d);
+            byte code = sig[at];
+            byte id = sig[at + 1];
+            int length = BinaryPrimitives.ReadUInt16LittleEndian(sig[(at + 2)..]);
+            ReadOnlySpan<byte> d = sig.Slice(at + 4, Math.Min(length, sig.Length - at - 4));
+            at += 4 + length;
+            if (d.Length < 4)
+            {
+                continue;
+            }
+            if (code == 0x03 && d.Length >= 6 && link.AvdtpRequests.TryGetValue(id, out ushort local))
+            {
+                // Connection Response to Windows' request: DCID is the AirPods' end. A pending one (result 1) is
+                // followed by the final one with the same identifier; a refused one opens no channel.
+                ushort result = BinaryPrimitives.ReadUInt16LittleEndian(d[4..]);
+                if (result != 1)
+                {
+                    link.AvdtpRequests.Remove(id);
+                }
+                if (result == 0)
+                {
+                    AddAvdtpChannel(link, local, BinaryPrimitives.ReadUInt16LittleEndian(d));
+                }
+            }
+            else if (code == 0x02 && BinaryPrimitives.ReadUInt16LittleEndian(d) == AvdtpPsm)
+            {
+                YieldStereoToWindowsLocked(link);
+                link.AvdtpIncoming.Add(BinaryPrimitives.ReadUInt16LittleEndian(d[2..]));
+            }
+            else
+            {
+                NoteInboundRfcommLocked(link, code, id, d);
+            }
         }
     }
 
-    private static void AddAvdtpChannel(Link link, ushort local, ushort remote)
+    private void AddAvdtpChannel(Link link, ushort local, ushort remote)
     {
         if (link.Avdtp is not { } a || a.MediaRemote != 0)
         {
-            // A new signaling channel starts a new stream session.
+            // A new signaling channel starts a new stream session; no answer ends a restart of the old one any more.
             link.Avdtp = new AvdtpState { SignalLocal = local, SignalRemote = remote };
+            EndA2dpRestartLocked(link);
             Log.Info("a2dp", $"{link.Address:X12}: AVDTP signaling 0x{local:X4}/0x{remote:X4}");
+            RetireWindowsStereoLocked(link);
             return;
         }
+        a.MediaLocal = local;
         a.MediaRemote = remote;
         Log.Info("a2dp", $"{link.Address:X12}: AVDTP media 0x{local:X4}/0x{remote:X4}");
+        RetireWindowsStereoLocked(link);
     }
 
     // An inbound AVDTP response to our own SUSPEND or START: never reaches Windows.
@@ -196,6 +219,7 @@ internal sealed partial class HciProxy
                 // The voice link ended while our SUSPEND was on its way: Windows still plays.
                 SendOwnAvdtpLocked(link, a, AvdtpStart);
             }
+            EndA2dpRestartLocked(link);
         }
         else if (accepted)
         {
@@ -226,7 +250,6 @@ internal sealed partial class HciProxy
             return;
         }
         link.A2dpHeld = false;
-        link.DroppingPdu = false;
         if (link.Avdtp is { } a && a.WindowsStreaming && !a.Streaming && a.Seid > 0)
         {
             SendOwnAvdtpLocked(link, a, AvdtpStart);
@@ -250,7 +273,8 @@ internal sealed partial class HciProxy
         await Task.Delay(AvdtpAnswerTimeout).ConfigureAwait(false);
         lock (_gate)
         {
-            if (link.Avdtp != a || a.OwnLabel < 0 || a.OwnSent != sent)
+            if (link.Avdtp != a || a.OwnLabel < 0 || a.OwnSent != sent
+                || !_links.TryGetValue(link.Handle, out Link? current) || current != link)
             {
                 return;
             }
@@ -260,7 +284,31 @@ internal sealed partial class HciProxy
             {
                 a.Streaming = false;
                 ContinueVoiceAfterSuspendLocked(link);
+                EndA2dpRestartLocked(link);
             }
+        }
+    }
+
+    // After their mic stream stops, AirPods can leave one bud silent until the A2DP stream starts again: it is suspended
+    // and started again here while Windows plays (not for a call or voice link, which hold the stream themselves).
+    private void RestartA2dpAfterMicLocked(Link link)
+    {
+        if (link.A2dpHeld || link.CallAudio || link.Voice is not null
+            || link.Avdtp is not { Streaming: true, WindowsStreaming: true, Seid: > 0, OwnLabel: < 0 })
+        {
+            return;
+        }
+        Log.Info("a2dp", $"{link.Address:X12}: the mic stopped: restarting the stream");
+        link.A2dpRestart = true;
+        HoldA2dpLocked(link);
+    }
+
+    private void EndA2dpRestartLocked(Link link)
+    {
+        if (link.A2dpRestart)
+        {
+            link.A2dpRestart = false;
+            ReleaseA2dpLocked(link);
         }
     }
 
@@ -296,6 +344,7 @@ internal sealed partial class HciProxy
     {
         public ushort SignalLocal;
         public ushort SignalRemote;
+        public ushort MediaLocal;
         public ushort MediaRemote;
         /// <summary>ACP SEID of the stream (the AirPods' sink endpoint).</summary>
         public byte Seid;

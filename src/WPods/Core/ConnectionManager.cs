@@ -42,6 +42,8 @@ public sealed class ConnectionManager : IAsyncDisposable
     private static readonly TimeSpan SlowRetryDelay = TimeSpan.FromSeconds(30);
     // Sessions in a row without an initial settings report before the pair is marked AttachGaveUp.
     private const int NoReportSessions = 3;
+    // From the attach until Windows' Hands-Free is turned off for a pair that still has it on.
+    private const int HandsFreeSettleMs = 10000;
 
     private readonly BluetoothLink _link = new();
     // Serializes every attach/detach decision; _session writes, _retries, _retrySerial and _disposed are guarded by it.
@@ -876,12 +878,32 @@ public sealed class ConnectionManager : IAsyncDisposable
     {
         // Set on the SetEnabled thread before Windows changes the service; read after the await.
         bool changing = false;
+        AapSession? session = Session;
         HostSettings settings = Settings.Get(address);
         bool hdVoice = HdVoiceOn(address, settings);
         HdVoiceChanged?.Invoke(address, hdVoice);
+        bool disable = settings.DisableHandsFree || hdVoice;
         try
         {
-            await ApplyHandsFreeAsync(address, settings.DisableHandsFree || hdVoice, () =>
+            // Windows sets up the pair's audio endpoints right after the link comes up; turning Hands-Free off during
+            // that leaves the stereo output without sound until Hands-Free connects once again.
+            if (disable && await Task.Run(() => HandsFree.IsEnabled(address)).ConfigureAwait(false))
+            {
+                Log.Info("conn", $"hands-free {Mac.Format(address)}: on in Windows, turned off once its audio is set up");
+                // Also not during a call: that would leave the stereo output paused for good.
+                do
+                {
+                    await Task.Delay(HandsFreeSettleMs).ConfigureAwait(false);
+                }
+                while (Session == session && session?.CallAudio == true);
+                // Detached meanwhile: the next attach applies it. A settings change meanwhile has applied its own.
+                settings = Settings.Get(address);
+                if (Session != session || !(settings.DisableHandsFree || HdVoiceOn(address, settings)))
+                {
+                    return;
+                }
+            }
+            await ApplyHandsFreeAsync(address, disable, () =>
             {
                 if (!changing)
                 {

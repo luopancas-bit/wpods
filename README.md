@@ -1,4 +1,4 @@
-<!-- release: v0.4.3 -->
+<!-- release: v0.4.5 -->
 <p align="center"><img src="docs/logo.png" width="128" alt="WPods logo"></p>
 
 <h1 align="center">WPods</h1>
@@ -13,6 +13,9 @@
 [![Support on Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20WPods-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/fpndev)
 
 </div>
+
+> [!IMPORTANT]
+> **Fork additions (`luopancas-bit/wpods`, based on upstream `v0.4.5`):** This fork adds an opt-in **Virtual USB Stereo playback endpoint (`WPods Stereo, <AirPods name>`)** streaming **48 kHz AAC-LC 256 kbps** (with optional `libfdk-aac` VBR 5 plugin and SBC Joint Stereo `bitpool=53` fallback) plus **shared HCI read-cancellation protection** for adapters such as `CSR8510 A10` (`0A12:0001`) where Windows fails to publish the native A2DP playback endpoint. See [docs/VIRTUAL-STEREO.zh-CN.md](docs/VIRTUAL-STEREO.zh-CN.md) for full details, tested hardware, and setup.
 
 > [!TIP]
 > **No Test Mode. No Secure Boot changes.** Most AirPods apps for Windows ask you to switch Windows into Test Mode to get all their features, which lowers your PC's security. WPods doesn't: you install it like any other app, and Secure Boot stays on. To our knowledge, WPods is the only AirPods app for Windows that gives you every feature this way.
@@ -46,6 +49,7 @@
 
 - **Free and open source.** GPL-3.0, no drivers of its own. No trial, no subscription.
 - **Stereo sound while the mic is on.** Your AirPods mic shows up in Windows as `Headset (A2DP, <AirPods name>)`, for example "Headset (A2DP, AirPods Pro)". Music and game audio stay stereo instead of dropping to the low-quality hands-free mode. Works on AirPods 4, AirPods 4 (ANC), AirPods 5, AirPods Pro 2 and Pro 3, and AirPods Max 2; older models send their mic only in hands-free mode (see [Supported AirPods](#supported-airpods)).
+- **Virtual USB Stereo playback (fork addition, opt-in).** On adapters where Windows' native A2DP playback endpoint stays unplugged after takeover (verified on `CSR8510 A10`), enabling `EnableVirtualStereo = 1` exposes a dedicated `WPods Stereo, <AirPods name>` 48 kHz output device over USB/IP, streaming **AAC-LC 256 kbps** via Windows Media Foundation (with optional `libfdk-aac` VBR 5 plugin and **SBC Joint Stereo `bitpool=53`** fallback) and automatically attaching/detaching with the AirPods Bluetooth link. See [docs/VIRTUAL-STEREO.zh-CN.md](docs/VIRTUAL-STEREO.zh-CN.md).
 - **HD voice for older AirPods (experimental).** AirPods without the stereo mic get their mic through WPods, in the best voice codec the AirPods and your Bluetooth adapter manage, with mic modes and voice enhancement. Sound turns mono while an app uses the mic. Turn it on per pair in Windows settings.
 - **Mic modes you can tune.** Standard, Voice Isolation and Wide Spectrum, each with a choice of noise-suppression models that run locally on your PC. Over a dozen models, plus Raw (no processing). Every model shows how heavy it is.
 - **Voice enhancement.** Make your voice clearer and more even for calls.
@@ -189,7 +193,7 @@ Supports AirPods (1st, 2nd and 3rd gen), AirPods 4 and 4 (ANC), AirPods 5, AirPo
 
 ## Support WPods
 
-WPods is free and stays free. If it's useful to you, you can support it on [Ko-fi](https://ko-fi.com/fpndev).
+WPods is free and stays free. If it's useful to you, you can support it on [Ko-fi](https://ko-fi.com/fpndev) or with PayPal (rimjoeh@gmail.com).
 
 Donations buy test hardware first. A few models run different chips and firmware, and they are the ones with the most open issues, such as codecs like AAC-ELD. Fixing those needs the real hardware. They're funded one at a time, in this order:
 
@@ -247,17 +251,19 @@ Based on each project's README, website and source code as of 2026-10-26. If som
 
 - **Intel Wi-Fi 6E AX211** (USB ID 8087:0033) - AirPods Pro 2 & 3 - tested by the maintainer
 - **Intel Wireless-AC 9460/9560** (USB ID 8087:0AAA) - AirPods Pro 2 - tested by [@KarlTaok](https://github.com/KarlTaok) ([report](https://github.com/FPNDev/wpods/issues/2))
+- **MediaTek RZ616 (MT7922)** (USB ID 0E8D:0616) - AirPods Pro 3 - tested by [@marcoturi](https://github.com/marcoturi) ([report](https://github.com/FPNDev/wpods/issues/9)); AirPods Pro 2 - tested by [@a-ceng](https://github.com/a-ceng) ([report](https://github.com/FPNDev/wpods/issues/14))
+- **CSR8510 A10** (USB ID `0A12:0001`) - AirPods 4 (ANC), Windows 11 24H2 x64 - tested in this fork with Virtual USB Stereo (`AAC-LC 256 kbps`) and shared HCI read-cancellation fix ([details](docs/VIRTUAL-STEREO.zh-CN.md))
 
 Thanks to everyone who provided adapter reports!
 
-Other AirPods models and other Bluetooth adapters (Realtek, MediaTek, Qualcomm, Broadcom and others) are supported but haven't been tested yet. On some PCs the Bluetooth adapter is one part of a combined USB device. WPods supports these too, but they haven't been tested yet either.
+Other AirPods models and other Bluetooth adapters (Realtek, Qualcomm, Broadcom and others) are supported but haven't been tested yet. On some PCs the Bluetooth adapter is one part of a combined USB device, like the MediaTek RZ616 above. WPods supports these too.
 
 **Your adapter helps everyone.** Every Bluetooth adapter is a little different, so please tell us how WPods works with yours, even if everything just works: [send an adapter report](https://github.com/FPNDev/wpods/issues/new?template=adapter_report.yml). It takes two minutes and shows the next person that their adapter is safe to use.
 
 ### What Setup changes
 
 - **Your Bluetooth adapter:** WPods' background service takes it over with WinUSB (built into Windows) and hands it back to Windows as a virtual adapter. Your Bluetooth devices keep working.
-- **usbip-win2:** Setup silently installs these Microsoft-signed USB/IP drivers by Vadym Hrynchyshyn (BSD 2-Clause). They provide the virtual Bluetooth adapter and the WPods mic.
+- **usbip-win2:** Setup silently installs these Microsoft-signed USB/IP drivers by Vadym Hrynchyshyn (BSD 2-Clause). They provide the virtual Bluetooth adapter, the WPods mic, and (when `EnableVirtualStereo = 1` is enabled in this fork) the `WPods Stereo, <AirPods name>` playback endpoint.
 - **Reversible:** the adapter goes back to Windows' own driver when you uninstall WPods, and on its own if the takeover fails 3 times in 10 minutes.
 - You do this at your own risk. WPods comes with no warranty.
 

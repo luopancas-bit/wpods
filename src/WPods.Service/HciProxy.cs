@@ -45,7 +45,7 @@ internal sealed partial class HciProxy
     private readonly byte[] _event = new byte[257];
     private int _eventHave;
     private readonly ByteQueue _eventsOut = new();
-    private readonly byte[] _aclHead = new byte[16];
+    private readonly byte[] _aclHead = new byte[20];
     private int _aclHeadHave;
     private Route _aclRoute;
     private int _aclRemaining;
@@ -86,6 +86,17 @@ internal sealed partial class HciProxy
 
     /// <summary>A SCO/eSCO link came up. Raised under the proxy lock on the event pipe thread.</summary>
     public event Action? CallAudioStarted;
+
+    /// <summary>A Classic ACL link to this address came up or closed. Raised under the proxy lock on the event pipe thread.</summary>
+    public event Action<ulong>? AclChanged;
+
+    public bool AclUp(ulong address)
+    {
+        lock (_gate)
+        {
+            return FindLinkLocked(address) is not null;
+        }
+    }
 
     public bool CallAudioActive
     {
@@ -249,6 +260,7 @@ internal sealed partial class HciProxy
                 Log.Warn("hci", $"incomplete event dropped ({_eventHave} bytes of 0x{_event[0]:X2})");
                 _eventHave = 0;
             }
+            Monitor.PulseAll(_gate);
         }
     }
 
@@ -283,6 +295,7 @@ internal sealed partial class HciProxy
                 // there during firmware download): passed through as is, and it answers the pending command.
                 _aclOut.Add(data.ToArray());
                 _aclOut.End();
+                Monitor.PulseAll(_gate);
                 Volatile.Write(ref _commandSentAt, 0);
                 return;
             }
@@ -324,6 +337,7 @@ internal sealed partial class HciProxy
                 {
                     FinishAclLocked();
                 }
+            Monitor.PulseAll(_gate);
             }
         }
     }
@@ -333,7 +347,50 @@ internal sealed partial class HciProxy
     {
         lock (_gate)
         {
-            return (events ? _eventsOut : _aclOut).Take(dest, out ended);
+            int copied = (events ? _eventsOut : _aclOut).Take(dest, out ended);
+            Monitor.PulseAll(_gate);
+            return copied;
+        }
+    }
+
+    internal int WaitTake(bool events, Span<byte> dest, Func<bool> cancelled, out bool ended)
+    {
+        lock (_gate)
+        {
+            ByteQueue queue = events ? _eventsOut : _aclOut;
+            while (!cancelled())
+            {
+                int copied = queue.Take(dest, out ended);
+                if (copied > 0)
+                {
+                    Monitor.PulseAll(_gate);
+                    return copied;
+                }
+                Monitor.Wait(_gate, 20); // Synthetic HCI replies may also be queued by the outbound worker.
+            }
+            ended = false;
+            return 0;
+        }
+    }
+
+    internal bool WaitForInputSpace(bool events, Func<bool> stopping)
+    {
+        lock (_gate)
+        {
+            ByteQueue queue = events ? _eventsOut : _aclOut;
+            while (queue.ChunkCount >= 2048 && !stopping())
+            {
+                Monitor.Wait(_gate, 20);
+            }
+            return !stopping();
+        }
+    }
+
+    internal void WakeInput()
+    {
+        lock (_gate)
+        {
+            Monitor.PulseAll(_gate);
         }
     }
 
@@ -343,11 +400,13 @@ internal sealed partial class HciProxy
         lock (_gate)
         {
             (events ? _eventsOut : _aclOut).PutBack(data, ended);
+            Monitor.PulseAll(_gate);
         }
     }
 
     // Bytes of the current packet needed to decide its route: the ACL header, and for a start fragment also the L2CAP
-    // header and the signaling command header with its first two CIDs (16 bytes), or the whole packet if shorter.
+    // header and one whole Connection Response, the longest signaling command noted (20 bytes), or the whole packet if
+    // shorter.
     private int AclHeaderNeeded()
     {
         if (_aclHeadHave < 4)
@@ -375,8 +434,9 @@ internal sealed partial class HciProxy
                 {
                     ushort cid = BinaryPrimitives.ReadUInt16LittleEndian(head[6..]);
                     link.InboundOurs = (link.Aap is { } ch && cid == ch.LocalCid) || (link.Decline is { } decline && cid == decline.LocalCid)
+                        || link.StereoChannels.ContainsKey(cid)
                         || (cid == 0x0001 && SignalingIsOursLocked(link, head[8..]))
-                        || (cid == 0x0001 && (link.Aap is not null || link.Decline is not null || link.Ids.Count > 0) && HasSeveralCommands(head))
+                        || (cid == 0x0001 && (OwnsStereo(link) || link.Aap is not null || link.Decline is not null || link.Ids.Count > 0) && HasSeveralCommands(head))
                         || IsOwnAvdtpAnswer(link, cid, head[8..]);
                     if (cid == 0x0001 && !link.InboundOurs)
                     {
@@ -443,6 +503,7 @@ internal sealed partial class HciProxy
     /// </summary>
     private sealed class ByteQueue
     {
+        public int ChunkCount => _chunks.Count;
         private readonly Queue<byte[]> _chunks = new();
         private int _offset;
 
@@ -560,7 +621,7 @@ internal sealed partial class HciProxy
     /// Windows' traffic never waits behind ours. Ours hold at most MaxOursOutstanding buffers (or the fragment count),
     /// so AirPods that stop taking our packets (e.g. busy with another device) cannot starve Windows.
     /// </summary>
-    public bool TryReserveOwn(byte[][] fragments)
+    public bool TryReserveOwn(byte[][] fragments, bool stereoMedia = false)
     {
         lock (_gate)
         {
@@ -569,8 +630,11 @@ internal sealed partial class HciProxy
             {
                 needed += CountedLocked(f);
             }
+            int ownLimit = stereoMedia && _aclBuffers >= 4 ? Math.Min(6, _aclBuffers - 2) : MaxOursOutstanding;
+            int reservedForOtherTraffic = stereoMedia && _aclBuffers >= needed + 2 ? 2 : 0;
             if (_aclBuffers != 0 && needed != 0
-                && (_outstanding + needed > _aclBuffers || OursOutstandingLocked() + needed > Math.Max(MaxOursOutstanding, needed)))
+                && (_outstanding + needed > _aclBuffers - reservedForOtherTraffic
+                    || OursOutstandingLocked() + needed > Math.Max(ownLimit, needed)))
             {
                 return false;
             }
@@ -946,6 +1010,7 @@ internal sealed partial class HciProxy
                     _links[handle] = link;
                     Log.Info("hci", $"ACL link 0x{handle:X3} to {address:X12}");
                     PrepareDeclineLocked(link);
+                    AclChanged?.Invoke(address);
                     break;
                 }
             case 0x3E when e.Length >= 6 && e[2] is 0x01 or 0x0A or 0x29 && e[3] == 0:
@@ -977,6 +1042,7 @@ internal sealed partial class HciProxy
                         if (!link.Le)
                         {
                             Log.Info("hci", $"ACL link 0x{handle:X3} to {link.Address:X12} closed, reason 0x{e[5]:X2}");
+                            AclChanged?.Invoke(link.Address);
                         }
                         EndVoiceOnLinkLossLocked(link);
                         EndChannelLocked(link, Protocol.ErrorNotConnected);
@@ -1098,6 +1164,11 @@ internal sealed partial class HciProxy
         foreach (Link link in _links.Values)
         {
             EndChannelLocked(link, Protocol.ErrorNotConnected);
+            if (!link.Le)
+            {
+                // Handlers that ask for the link state wait for the proxy lock, so they see the links gone.
+                AclChanged?.Invoke(link.Address);
+            }
         }
         if (_links.Count > 0)
         {
@@ -1162,7 +1233,7 @@ internal sealed partial class HciProxy
         SendL2capLocked(link, 0x0001, cmd);
     }
 
-    private void SendL2capLocked(Link link, ushort cid, ReadOnlySpan<byte> payload)
+    private void SendL2capLocked(Link link, ushort cid, ReadOnlySpan<byte> payload, StereoL2capChannel? stereoMedia = null)
     {
         if (_send is not { } send)
         {
@@ -1183,7 +1254,8 @@ internal sealed partial class HciProxy
             Array.Copy(l2, off, acl, 4, n);
             fragments.Add(acl);
         }
-        send(new Urb { Internal = true, Fragments = [.. fragments], Seq = (uint)link.Handle });
+        send(new Urb { Internal = true, Fragments = [.. fragments], Seq = (uint)link.Handle, StereoMedia = stereoMedia,
+            StereoDeadline = stereoMedia is null ? 0 : Environment.TickCount64 + 200 });
     }
 
     // A signaling frame longer than its first command holds several; while we have a channel or requests on the link,
@@ -1199,6 +1271,10 @@ internal sealed partial class HciProxy
         }
         byte code = sig[0];
         byte id = sig[1];
+        if (IsRetiringStereoSignalLocked(link, sig))
+        {
+            return true;
+        }
         if (code is 0x01 or 0x03 or 0x05 or 0x07)
         {
             // Windows' identifiers reach our range too: a response is ours only if it answers our request kind with that
@@ -1217,7 +1293,8 @@ internal sealed partial class HciProxy
         // The AirPods open RFCOMM for Hands-Free while Windows has it off: refused here at once (see RefusesRfcommLocked).
         if (code == 0x02)
         {
-            return sig.Length >= 8 && BinaryPrimitives.ReadUInt16LittleEndian(sig[4..]) == RfcommPsm && RefusesRfcommLocked(link);
+            return (OwnsStereo(link) && IsAvdtpConnectionRequest(sig))
+                || (sig.Length >= 8 && BinaryPrimitives.ReadUInt16LittleEndian(sig[4..]) == RfcommPsm && RefusesRfcommLocked(link));
         }
         // Configure_Request and Disconnection_Request name the destination CID first: ours.
         if (code is not (0x04 or 0x06) || sig.Length < 6)
@@ -1225,7 +1302,8 @@ internal sealed partial class HciProxy
             return false;
         }
         ushort dcid = BinaryPrimitives.ReadUInt16LittleEndian(sig[4..]);
-        return (link.Aap is { } ch && dcid == ch.LocalCid) || (link.Decline is { } decline && dcid == decline.LocalCid);
+        return (link.Aap is { } ch && dcid == ch.LocalCid) || (link.Decline is { } decline && dcid == decline.LocalCid)
+            || link.StereoChannels.ContainsKey(dcid);
     }
 
     // Windows answers an RFCOMM channel from the AirPods while their Hands-Free service is off, but never their first
@@ -1285,10 +1363,7 @@ internal sealed partial class HciProxy
                 }
                 else
                 {
-                    if (command.Length >= 8)
-                    {
-                        NoteInboundRfcommLocked(link, command[0], command[1], command[4..]);
-                    }
+                    NoteInboundSignalingLocked(link, command);
                     windows.AddRange(command);
                 }
                 at = end;
@@ -1317,6 +1392,7 @@ internal sealed partial class HciProxy
                     if (!mic)
                     {
                         link.MicChangedAt = Environment.TickCount64;
+                        RestartA2dpAfterMicLocked(link);
                     }
                 }
             }
@@ -1325,6 +1401,10 @@ internal sealed partial class HciProxy
         else if (link.Decline is { } decline && cid == decline.LocalCid)
         {
             OnDeclineFrameLocked(link, decline, pdu.AsSpan(4));
+        }
+        else if (link.StereoChannels.TryGetValue(cid, out StereoL2capChannel? stereo))
+        {
+            stereo.Receive(pdu[4..]);
         }
         else if (link.Avdtp is { } avdtp && cid == avdtp.SignalLocal)
         {
@@ -1342,6 +1422,19 @@ internal sealed partial class HciProxy
         byte code = sig[0];
         byte id = sig[1];
         ReadOnlySpan<byte> d = sig[4..];
+        if (HandleRetiringStereoSignalLocked(link, sig))
+        {
+            return;
+        }
+        if (HandleStereoSignalingLocked(link, code, id, d))
+        {
+            return;
+        }
+        if (code == 2 && OwnsStereo(link) && IsAvdtpConnectionRequest(sig))
+        {
+            SendCommandLocked(link, 3, id, [0, 0, d[2], d[3], 2, 0, 0, 0]);
+            return;
+        }
         AapChannel? ch = link.Aap;
         Log.Info("aap", $"{link.Address:X12}: signaling 0x{code:X2} id 0x{id:X2} {Convert.ToHexString(d[..Math.Min(d.Length, 12)])}");
         switch (code)
@@ -1807,6 +1900,12 @@ internal sealed partial class HciProxy
 
     private static void EndChannelLocked(Link link, int error)
     {
+        foreach (StereoL2capChannel stereo in link.StereoChannels.Values)
+        {
+            stereo.End("Bluetooth ACL closed.");
+        }
+        link.StereoChannels.Clear();
+        link.StereoMedia = null;
         if (link.Aap is { } ch)
         {
             DropLocked(ch);
@@ -1859,8 +1958,15 @@ internal sealed partial class HciProxy
         /// <summary>Windows' L2CAP requests for AVDTP (id -> its CID) and the AirPods' AVDTP channel requests (their CIDs).</summary>
         public readonly Dictionary<byte, ushort> AvdtpRequests = [];
         public readonly HashSet<ushort> AvdtpIncoming = [];
+        public readonly Dictionary<ushort, StereoL2capChannel> StereoChannels = [];
+        public bool StereoOpening;
+        public StereoL2capChannel? StereoMedia;
+        public readonly List<RetiringStereoChannel> RetiringStereo = [];
+        public byte NextStereoWindowsId = 0x80;
         /// <summary>The A2DP stream is held for our voice link; the rest of a dropped media PDU is dropped too.</summary>
         public bool A2dpHeld;
+        /// <summary>The hold only restarts the stream after the AirPods' mic stopped: released once SUSPEND is done.</summary>
+        public bool A2dpRestart;
         public bool DroppingPdu;
         public byte NextId = 0xC0;
         public readonly Dictionary<byte, Request> Ids = [];

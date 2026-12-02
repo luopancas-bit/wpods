@@ -14,6 +14,7 @@ internal sealed class RadioLink : IDisposable
     private readonly NetworkStream _stream;
     private readonly WinUsbDevice _device;
     private readonly HciProxy _hci;
+    private readonly Action<nint, byte> _abortPipe;
     private readonly Lock _write = new();
     private readonly ConcurrentDictionary<byte, BlockingCollection<Urb>> _queues = new();
     private readonly ConcurrentDictionary<uint, Urb> _live = new();
@@ -42,16 +43,22 @@ internal sealed class RadioLink : IDisposable
     private readonly byte _eventPipe;
     private readonly byte _aclIn;
     private readonly byte _aclOut;
+    private readonly bool _continuousHci;
+    private readonly List<(Thread Thread, byte Pipe, nint Interface)> _hciReaders = [];
+    private volatile bool _hciStopping;
     private readonly List<Thread> _workers = [];
     private int _lost;
 
-    public RadioLink(TcpClient client, WinUsbDevice device, HciProxy hci)
+    public RadioLink(TcpClient client, WinUsbDevice device, HciProxy hci, Action<nint, byte>? abortPipe = null, bool continuousHci = false)
     {
         _client = client;
         _stream = client.GetStream();
         _device = device;
         _hci = hci;
+        _abortPipe = abortPipe ?? WinUsbDevice.Abort;
         (_eventPipe, _aclIn, _aclOut) = FindHciPipes(device.ConfigDescriptor);
+        _continuousHci = continuousHci && _eventPipe != 0 && _aclIn != 0
+            && device.TryGetPipeInterface(_eventPipe, out _) && device.TryGetPipeInterface(_aclIn, out _);
         Log.Info("radio", $"HCI pipes: events 0x{_eventPipe:X2}, ACL in 0x{_aclIn:X2}, ACL out 0x{_aclOut:X2}");
     }
 
@@ -81,6 +88,11 @@ internal sealed class RadioLink : IDisposable
         _hci.VoiceLinkChanged += OnVoiceLinkChanged;
         try
         {
+            if (_continuousHci)
+            {
+                StartHciReader(_eventPipe);
+                StartHciReader(_aclIn);
+            }
             Loop();
         }
         catch (Exception e) when (e is IOException or ObjectDisposedException or SocketException or EndOfStreamException)
@@ -241,10 +253,18 @@ internal sealed class RadioLink : IDisposable
                     return;
                 }
                 u.Cancelled = true;
-                // Only while this transfer runs (Completed is set before the pipe's next one starts).
-                if (u.Running && u.Pipe != 0 && _device.TryGetPipeInterface(u.Pipe, out nint iface))
+                if (_continuousHci && (u.Pipe == _eventPipe || u.Pipe == _aclIn))
                 {
-                    WinUsbDevice.Abort(iface, u.Pipe);
+                    _hci.WakeInput();
+                }
+                // Windows owns the request, not the shared HCI stream. Aborting an event/ACL read can consume a
+                // partial packet and return ERROR_OPERATION_ABORTED, losing bytes before the parser sees them.
+                // Let ReadIn route the next physical read, then observe Cancelled and leave its bytes queued for
+                // Windows' next request. Stop() still aborts the physical pipes when the whole link is disposed.
+                if (u.Running && u.Pipe != 0 && u.Pipe != _eventPipe && u.Pipe != _aclIn
+                    && _device.TryGetPipeInterface(u.Pipe, out nint iface))
+                {
+                    _abortPipe(iface, u.Pipe);
                 }
                 Send(UsbIp.RetUnlinkFrame(seq, UsbIp.ECONNRESET));
             }
@@ -319,7 +339,8 @@ internal sealed class RadioLink : IDisposable
         {
             while (!q.IsCompleted)
             {
-                if (!q.TryTake(out Urb? u, deferred.Count > 0 ? 50 : Timeout.Infinite))
+                int wait = deferred.TryPeek(out Urb? first) ? first.StereoMedia is null ? 50 : 5 : Timeout.Infinite;
+                if (!q.TryTake(out Urb? u, wait))
                 {
                     FlushDeferred(deferred);
                     continue;
@@ -331,6 +352,10 @@ internal sealed class RadioLink : IDisposable
                 }
                 if (u.Internal)
                 {
+                    if (u.StereoMedia is not null && deferred.Count > 0)
+                    {
+                        FlushDeferred(deferred);
+                    }
                     // Ours wait without blocking Windows' packets: while Windows is mid-PDU on the link, while the
                     // controller has no buffers, and behind earlier ones of ours.
                     if (deferred.Count > 0 || _hci.MustDefer((int)u.Seq) || !WriteInternal(u))
@@ -386,6 +411,16 @@ internal sealed class RadioLink : IDisposable
         {
             if (!_hci.LinkExists((int)u.Seq))
             {
+                if (u.StereoMedia is { } stereo)
+                {
+                    _hci.CompleteStereoMedia(stereo, written: false);
+                }
+                deferred.Dequeue();
+                continue;
+            }
+            if (u.StereoMedia is { } expired && Environment.TickCount64 >= u.StereoDeadline)
+            {
+                _hci.CompleteStereoMedia(expired, written: false);
                 deferred.Dequeue();
                 continue;
             }
@@ -401,12 +436,29 @@ internal sealed class RadioLink : IDisposable
     // (nothing written; tried again later); true when written, or dropped on a write error.
     private bool WriteInternal(Urb u)
     {
+        if (u.StereoMedia is not { } stereo)
+        {
+            return WriteInternalFragments(u, out _);
+        }
+        bool written = false;
+        if (Environment.TickCount64 < u.StereoDeadline && _hci.CanWriteStereoMedia(stereo)
+            && !WriteInternalFragments(u, out written))
+        {
+            return false;
+        }
+        _hci.CompleteStereoMedia(stereo, written);
+        return true;
+    }
+
+    private bool WriteInternalFragments(Urb u, out bool written)
+    {
+        written = false;
         if (!_device.TryGetPipeInterface(_aclOut, out nint iface))
         {
             return true;
         }
         byte[][] fragments = u.Fragments!;
-        if (!_hci.TryReserveOwn(fragments))
+        if (!_hci.TryReserveOwn(fragments, stereoMedia: u.StereoMedia is not null))
         {
             return false;
         }
@@ -430,6 +482,7 @@ internal sealed class RadioLink : IDisposable
                 Log.Info("radio", $"own signaling packet written: {Convert.ToHexString(fragment)} ({got} bytes)");
             }
         }
+        written = true;
         return true;
     }
 
@@ -463,12 +516,13 @@ internal sealed class RadioLink : IDisposable
         else
         {
             bool acl = pipe == _aclOut;
-            if (acl && _hci.FilterWindowsAcl(u.Data))
+            byte[] data = acl ? _hci.RefuseWindowsStereoConnections(u.Data) : u.Data;
+            if (acl && (data.Length == 0 || _hci.FilterWindowsAcl(data)))
             {
                 // Held A2DP media or an AVDTP command answered by the proxy: completed as if sent.
                 got = (uint)u.Data.Length;
             }
-            else if (acl && !_hci.ReserveOut(u.Data, () => u.Cancelled))
+            else if (acl && !_hci.ReserveOut(data, () => u.Cancelled))
             {
                 u.Running = false;
                 _live.TryRemove(u.Seq, out _);
@@ -476,12 +530,16 @@ internal sealed class RadioLink : IDisposable
             }
             else
             {
-                int error = _device.Write(iface, pipe, u.Data, out got);
+                int error = _device.Write(iface, pipe, data, out got);
+                if (error == 0 && got == data.Length)
+                {
+                    got = (uint)u.Data.Length;
+                }
                 if (error != 0)
                 {
                     if (acl)
                     {
-                        _hci.UnreserveOut(u.Data);
+                        _hci.UnreserveOut(data);
                     }
                     NoteError(error);
                     status = UsbIp.Errno(error);
@@ -516,6 +574,17 @@ internal sealed class RadioLink : IDisposable
         var buffer = new byte[u.Length];
         bool events = pipe == _eventPipe;
         bool hci = events || pipe == _aclIn;
+        if (_continuousHci && hci)
+        {
+            if (buffer.Length == 0)
+            {
+                return (0, 0, [], false, false);
+            }
+            int got = _hci.WaitTake(events, buffer, () => u.Cancelled || _hciStopping, out bool ended);
+            return got == 0
+                ? (UsbIp.ECONNRESET, 0, [], false, false)
+                : (0, (uint)got, buffer[..got], true, ended);
+        }
         var read = hci ? new byte[u.Length] : buffer;
         while (true)
         {
@@ -550,6 +619,96 @@ internal sealed class RadioLink : IDisposable
             else
             {
                 _hci.FeedAcl(read.AsSpan(0, (int)got));
+            }
+        }
+    }
+
+    private void StartHciReader(byte pipe)
+    {
+        if (!_device.TryGetPipeInterface(pipe, out nint iface))
+        {
+            return;
+        }
+        byte[] config = _device.ConfigDescriptor;
+        int packetBytes = 64;
+        for (int at = 0; at + 2 <= config.Length && config[at] >= 2 && config[at] <= config.Length - at; at += config[at])
+        {
+            if (config[at] >= 7 && config[at + 1] == 5 && config[at + 2] == pipe)
+            {
+                packetBytes = Math.Max(1, BinaryPrimitives.ReadUInt16LittleEndian(config.AsSpan(at + 4)) & 0x7FF);
+                break;
+            }
+        }
+        var reader = new Thread(() => ReadHciPipe(pipe, iface, packetBytes))
+            { IsBackground = true, Name = $"HCI IN {pipe:X2}", Priority = ThreadPriority.AboveNormal };
+        _hciReaders.Add((reader, pipe, iface));
+        reader.Start();
+    }
+
+    private void ReadHciPipe(byte pipe, nint iface, int packetBytes)
+    {
+        var buffer = new byte[packetBytes];
+        bool events = pipe == _eventPipe;
+        int errors = 0;
+        while (_hci.WaitForInputSpace(events, () => _hciStopping))
+        {
+            int error = _device.Read(iface, pipe, buffer, out uint got);
+            if (_hciStopping)
+            {
+                return;
+            }
+            if (error != 0)
+            {
+                NoteError(error);
+                if (DeviceLost || ++errors >= 5)
+                {
+                    Log.Warn("radio", $"continuous HCI IN 0x{pipe:X2} stopped, Win32 error {error}");
+                    _client.Dispose();
+                    return;
+                }
+                Thread.Sleep(20);
+                continue;
+            }
+            errors = 0;
+            if (got == 0)
+            {
+                continue;
+            }
+            if (events)
+            {
+                _hci.FeedEvents(buffer.AsSpan(0, (int)got), complete: got < buffer.Length);
+            }
+            else
+            {
+                _hci.FeedAcl(buffer.AsSpan(0, (int)got));
+            }
+        }
+    }
+
+    private void StopHciReaders()
+    {
+        if (!_continuousHci)
+        {
+            return;
+        }
+        _hciStopping = true;
+        _hci.WakeInput();
+        foreach (var reader in _hciReaders)
+        {
+            _abortPipe(reader.Interface, reader.Pipe);
+        }
+        foreach (var reader in _hciReaders)
+        {
+            // Abort can race a reader that was between the stop check and the WinUSB call.
+            long end = Environment.TickCount64 + 2000;
+            while (!reader.Thread.Join(50))
+            {
+                _abortPipe(reader.Interface, reader.Pipe);
+                if (Environment.TickCount64 >= end)
+                {
+                    Log.Warn("radio", $"continuous HCI IN 0x{reader.Pipe:X2} did not stop within two seconds");
+                    break;
+                }
             }
         }
     }
@@ -642,12 +801,12 @@ internal sealed class RadioLink : IDisposable
         }
         ulong setup = BinaryPrimitives.ReadUInt64LittleEndian(sp);
         byte[] buffer = u.In ? new byte[u.Length] : u.Data[8..];
-        if (u.Length == 4 && rt == (u.In ? 0xC2 : 0x42) && req == (u.In ? 0x01 : 0x02)
-            && !_device.TryGetPipeInterface((byte)index, out _))
+        if (u.Length == 4 && req == (u.In ? 0x01 : 0x02)
+            && ((rt == (u.In ? 0xC2 : 0x42) && !_device.TryGetPipeInterface((byte)index, out _)) || rt == (u.In ? 0xDE : 0x5E)))
         {
             // MediaTek register read/write over the USB hardware path (address in wValue:wIndex), sent to an endpoint
-            // that does not exist, which WinUSB refuses for most addresses: writes are dropped, reads use the plain
-            // register read of the same address.
+            // that does not exist or (newer drivers, as Linux does) with a reserved recipient, which WinUSB refuses:
+            // writes are dropped, reads use the plain register read of the same address.
             if (!_uhwLogged)
             {
                 _uhwLogged = true;
@@ -1185,6 +1344,7 @@ internal sealed class RadioLink : IDisposable
     private void Stop()
     {
         _client.Dispose();
+        StopHciReaders();
         lock (_isoLock)
         {
             _voiceClosed = true;

@@ -1,0 +1,222 @@
+namespace WPods.Service;
+
+/// <summary>Opt-in bridge from the virtual USB playback endpoint to WPods' own AVDTP stream.</summary>
+internal sealed class StereoPlayback(HciProxy hci) : IDisposable
+{
+    private const int IdleGraceMs = 3000;
+    private readonly Lock _gate = new();
+    private readonly SemaphoreSlim _playingChanged = new(0, 1);
+    private IStereoPacketizer? _encoder;
+    private long _queued;
+    private long _dropped;
+
+    public void Dispose() => _playingChanged.Dispose();
+
+    private void SignalPlayingChanged()
+    {
+        try
+        {
+            _playingChanged.Release();
+        }
+        catch (SemaphoreFullException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    public static void Run(HciProxy hci, ulong address, string? deviceName, CancellationToken stop)
+    {
+        const string bus = "1-99";
+        try
+        {
+            using var server = new UsbIpServer();
+            int port = 0;
+            try
+            {
+                byte[] info = UsbIp.DeviceInfo(bus, StereoProbe.Device, StereoProbe.Config, 2);
+                var attached = server.AttachAsync(bus, info, stop).GetAwaiter().GetResult();
+                port = attached.Port;
+                using var client = attached.Client;
+                using var stopWithUsb = CancellationTokenSource.CreateLinkedTokenSource(stop);
+                using var disposeOnStop = stopWithUsb.Token.Register(client.Dispose);
+                using var playback = new StereoPlayback(hci);
+                var usb = new StereoProbe(playback.OnPcm, message => Log.Info("stereo", message), _ => playback.SignalPlayingChanged(), deviceName, address);
+                Log.Info("stereo", $"virtual USB stereo endpoint attached on port {port}");
+                Task bluetooth = playback.ServeBluetoothAsync(usb, address, stopWithUsb.Token);
+                try
+                {
+                    usb.Serve(client.GetStream(), stopWithUsb.Token);
+                }
+                finally
+                {
+                    stopWithUsb.Cancel();
+                    bluetooth.GetAwaiter().GetResult();
+                }
+            }
+            finally
+            {
+                if (port > 0)
+                {
+                    UsbIpServer.Detach(port);
+                }
+                server.StopReconnect(bus);
+            }
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested)
+        {
+            // Service stopped.
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            Log.Error("stereo", "experimental playback stopped", e);
+        }
+    }
+
+    private async Task ServeBluetoothAsync(StereoProbe usb, ulong address, CancellationToken stop)
+    {
+        string? lastFailure = null;
+        while (!stop.IsCancellationRequested)
+        {
+            try
+            {
+                if (usb.Playing)
+                {
+                    await PlayAsync(usb, address, stop).ConfigureAwait(false);
+                    lastFailure = null;
+                    continue;
+                }
+                await _playingChanged.WaitAsync(500, stop).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception e) when (e is IOException or TimeoutException or OperationCanceledException or InvalidOperationException)
+            {
+                if (lastFailure != e.Message)
+                {
+                    lastFailure = e.Message;
+                    Log.Warn("stereo", $"Bluetooth playback unavailable: {e.Message}");
+                }
+                int backoffMs = e.Message.Contains("encrypted", StringComparison.OrdinalIgnoreCase) ? 250 : 2000;
+                if (stop.WaitHandle.WaitOne(backoffMs))
+                {
+                    return;
+                }
+            }
+        }
+    }
+
+    private async Task PlayAsync(StereoProbe usb, ulong address, CancellationToken stop)
+    {
+        int sampleRate = usb.SampleRate;
+        var (stream, signaling, media) = await hci.StartStereoAsync(address, sampleRate, stop).ConfigureAwait(false);
+        try
+        {
+            Action<ReadOnlyMemory<byte>> emit = packet =>
+            {
+                if (hci.TryQueueStereoMedia(media, packet.Span))
+                {
+                    _queued++;
+                }
+                else
+                {
+                    _dropped++;
+                }
+            };
+            Action<ReadOnlyMemory<byte>[], int> emitBatch = (packets, count) =>
+            {
+                if (hci.TryQueueStereoMediaBatch(media, packets, count))
+                {
+                    _queued += count;
+                }
+                else
+                {
+                    _dropped += count;
+                }
+            };
+            IStereoPacketizer? fdk = stream.Codec == StereoCodec.Aac
+                ? StereoFdkAacPacketizer.TryCreate(sampleRate, stream.Bitrate, media.PeerMtu, emit)
+                : null;
+            using IStereoPacketizer encoder = fdk ?? (stream.Codec == StereoCodec.Aac
+                ? new StereoAacPacketizer(sampleRate, stream.Bitrate, media.PeerMtu, emit, emitBatch)
+                : new StereoSbcPacketizer(sampleRate, emit));
+            lock (_gate)
+            {
+                _queued = _dropped = 0;
+                _encoder = encoder;
+            }
+            string codecLabel = encoder switch
+            {
+                StereoFdkAacPacketizer f => $"FDK-AAC VBR5 {f.Bitrate / 1000} kbps",
+                StereoAacPacketizer a => $"AAC {a.Bitrate / 1000} kbps",
+                StereoSbcPacketizer s => $"SBC Joint Stereo {s.Bitrate / 1000} kbps",
+                _ => stream.Codec.ToString(),
+            };
+            Log.Info("stereo", $"AVDTP streaming ({codecLabel}, {sampleRate} Hz), MTU {media.PeerMtu}");
+            try
+            {
+                long idleSince = 0;
+                while (hci.CanWriteStereoMedia(media) && usb.SampleRate == sampleRate)
+                {
+                    if (usb.Playing)
+                    {
+                        idleSince = 0;
+                    }
+                    else
+                    {
+                        long now = Environment.TickCount64;
+                        if (idleSince == 0)
+                        {
+                            idleSince = now;
+                        }
+                        else if (now - idleSince >= IdleGraceMs)
+                        {
+                            break;
+                        }
+                    }
+                    await _playingChanged.WaitAsync(200, stop).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                lock (_gate)
+                {
+                    _encoder = null;
+                    var (written, discarded) = hci.StereoMediaTotals(media);
+                    Log.Info("stereo", $"AVDTP stopped: {_queued} queued, {written} written, {_dropped} dropped before queue, {discarded} discarded after queue");
+                }
+            }
+        }
+        finally
+        {
+            try
+            {
+                if (hci.CanWriteStereoMedia(media))
+                {
+                    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+                    await stream.CloseAsync(timeout.Token).ConfigureAwait(false);
+                }
+            }
+            catch (Exception e) when (e is IOException or TimeoutException or OperationCanceledException or InvalidOperationException)
+            {
+                Log.Warn("stereo", $"AVDTP close did not complete: {e.Message}");
+            }
+            finally
+            {
+                hci.CloseStereoChannel(media, "Stereo playback stopped.");
+                hci.CloseStereoChannel(signaling, "Stereo playback stopped.");
+            }
+        }
+    }
+
+    private void OnPcm(ReadOnlySpan<byte> pcm)
+    {
+        lock (_gate)
+        {
+            _encoder?.Push(pcm);
+        }
+    }
+}
