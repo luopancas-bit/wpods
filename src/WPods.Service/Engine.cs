@@ -34,6 +34,15 @@ internal sealed class Engine
     private UsbIpServer? _server;
     private Thread? _supervisor;
     private Thread? _micThread;
+    private Thread? _stereoThread;
+    private readonly Lock _stereoLock = new();
+    private readonly AutoResetEvent _stereoChanged = new(false);
+    private CancellationTokenSource? _stereoLease;
+    private readonly bool _virtualStereoEnabled;
+    private readonly ulong _stereoExplicitAddress;
+    private ulong _stereoAddress;
+    private string? _stereoName;
+    private bool _stereoAppConnected;
     private ServiceState _state = ServiceState.Starting;
     private string _detail = "";
     private MicDevice? _mic;
@@ -68,6 +77,18 @@ internal sealed class Engine
                 if (key.GetValue("MicAddress") is long address && key.GetValue("MicName") is string name)
                 {
                     _micWanted = ((ulong)address, name, key.GetValue("MicHd") is 1);
+                }
+                _virtualStereoEnabled = key.GetValue("EnableVirtualStereo") is 1;
+                if (key.GetValue("ExperimentalStereoAddress") is long stereo && stereo is > 0 and <= 0xFFFFFFFFFFFFL)
+                {
+                    _stereoExplicitAddress = (ulong)stereo;
+                    _stereoAddress = _stereoExplicitAddress;
+                    _stereoName = _micWanted is { } mw && mw.Address == _stereoExplicitAddress ? mw.Name : null;
+                }
+                else if (_virtualStereoEnabled && _micWanted is { } active)
+                {
+                    _stereoAddress = active.Address;
+                    _stereoName = active.Name;
                 }
             }
         }
@@ -308,6 +329,12 @@ internal sealed class Engine
         _supervisor.Start();
         _micThread = new Thread(ServeMic) { IsBackground = true, Name = "mic" };
         _micThread.Start();
+        if (_virtualStereoEnabled || _stereoExplicitAddress != 0)
+        {
+            _stereoThread = new Thread(ServeStereo)
+                { IsBackground = true, Name = "stereo USB", Priority = ThreadPriority.AboveNormal };
+            _stereoThread.Start();
+        }
         _unusedTimer = new Timer(_ => RestoreUnused(), null, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(30));
     }
 
@@ -316,15 +343,98 @@ internal sealed class Engine
         _unusedTimer?.Dispose();
         _removedWatch?.Dispose();
         _stop.Cancel();
+        SetStereoAppConnected(false);
         DetachMic();
         _micChanged.Set();
         _supervisor?.Join(10000);
         _micThread?.Join(5000);
+        _stereoThread?.Join(5000);
         _server?.Dispose();
         Updater?.Dispose();
         if (restoreNative)
         {
             RestoreNative();
+        }
+    }
+
+    internal void SetStereoAppConnected(bool connected)
+    {
+        if (!_virtualStereoEnabled && _stereoExplicitAddress == 0)
+        {
+            return;
+        }
+        lock (_stereoLock)
+        {
+            _stereoAppConnected = connected && !_stop.IsCancellationRequested;
+            _hci.SetExclusiveStereoTarget(_stereoAppConnected ? _stereoAddress : 0);
+            if (!_stereoAppConnected)
+            {
+                _stereoLease?.Cancel();
+            }
+            _stereoChanged.Set();
+        }
+    }
+
+    private void UpdateStereoTarget(ulong address, string? name)
+    {
+        if (!_virtualStereoEnabled || _stereoExplicitAddress != 0)
+        {
+            return;
+        }
+        lock (_stereoLock)
+        {
+            if (_stereoAddress == address && _stereoName == name)
+            {
+                return;
+            }
+            bool addressChanged = _stereoAddress != address;
+            _stereoAddress = address;
+            _stereoName = name;
+            if (_stereoAppConnected)
+            {
+                _hci.SetExclusiveStereoTarget(address);
+            }
+            if (addressChanged)
+            {
+                _stereoLease?.Cancel();
+            }
+            _stereoChanged.Set();
+        }
+    }
+
+    private void ServeStereo()
+    {
+        while (!_stop.IsCancellationRequested)
+        {
+            using var lease = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+            ulong target;
+            string? targetName;
+            bool connected;
+            lock (_stereoLock)
+            {
+                target = _stereoAddress;
+                targetName = _stereoName;
+                connected = _stereoAppConnected && target != 0 && _hci.AclUp(target);
+                if (connected)
+                {
+                    _stereoLease = lease;
+                }
+            }
+            if (connected)
+            {
+                try
+                {
+                    StereoPlayback.Run(_hci, target, targetName, lease.Token);
+                }
+                finally
+                {
+                    lock (_stereoLock)
+                    {
+                        _stereoLease = null;
+                    }
+                }
+            }
+            WaitHandle.WaitAny([_stereoChanged, _stop.Token.WaitHandle], 2000);
         }
     }
 
@@ -452,6 +562,7 @@ internal sealed class Engine
         // The mic thread attaches the new mic after the detach.
         DetachMic();
         _micChanged.Set();
+        UpdateStereoTarget(address, name);
     }
 
     private const string HdVoiceKey = RadioDriver.StateKey + @"\HdVoice";
@@ -544,6 +655,21 @@ internal sealed class Engine
             DetachMic();
         }
         _micChanged.Set();
+
+        if (_virtualStereoEnabled || _stereoExplicitAddress != 0)
+        {
+            lock (_stereoLock)
+            {
+                if (_stereoAddress != 0 && (address == 0 || address == _stereoAddress))
+                {
+                    if (!_hci.AclUp(_stereoAddress))
+                    {
+                        _stereoLease?.Cancel();
+                    }
+                    _stereoChanged.Set();
+                }
+            }
+        }
     }
 
     private void DetachMic()
@@ -778,7 +904,7 @@ internal sealed class Engine
             {
                 if (!removing)
                 {
-                    link = new RadioLink(client, device, _hci);
+                    link = new RadioLink(client, device, _hci, continuousHci: _virtualStereoEnabled || _stereoExplicitAddress != 0);
                 }
             }
             if (link is not { } current)

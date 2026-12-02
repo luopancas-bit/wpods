@@ -280,6 +280,7 @@ internal sealed unsafe partial class FfmpegEncoder : IDisposable
 
     // Samples per encoder frame; 0 for raw PCM.
     private readonly int _frameSamples;
+    private readonly int _channels = 1;
     private short* _queue;
     private int _queued;
     private byte* _context;
@@ -289,9 +290,10 @@ internal sealed unsafe partial class FfmpegEncoder : IDisposable
 
     /// <param name="options">Encoder options for avcodec_open2.</param>
     /// <param name="frameSamples">Samples per frame the opened encoder must take (checked).</param>
-    public FfmpegEncoder(string codec, IEnumerable<KeyValuePair<string, string>> options, int rate, int frameSamples)
+    public FfmpegEncoder(string codec, IEnumerable<KeyValuePair<string, string>> options, int rate, int frameSamples, int channels = 1)
     {
         _frameSamples = frameSamples;
+        _channels = channels;
         _queue = (short*)NativeMemory.AllocZeroed(QueueSamples * sizeof(short));
         void* dictionary = null;
         try
@@ -311,7 +313,7 @@ internal sealed unsafe partial class FfmpegEncoder : IDisposable
             *(int*)(_context + FfmpegDecoder.ContextSampleRate) = rate;
             *(int*)(_context + FfmpegDecoder.ContextSampleFormat) = FfmpegDecoder.SampleFormatS16;
             // The context's layout starts unspecified: nothing to uninit.
-            FfmpegDecoder.av_channel_layout_default(_context + FfmpegDecoder.ContextChannelLayout, 1);
+            FfmpegDecoder.av_channel_layout_default(_context + FfmpegDecoder.ContextChannelLayout, channels);
             foreach ((string key, string value) in options)
             {
                 fixed (byte* k = Ascii(key))
@@ -332,8 +334,8 @@ internal sealed unsafe partial class FfmpegEncoder : IDisposable
             }
             *(int*)(_frame + FfmpegDecoder.FrameSamples) = frameSamples;
             *(int*)(_frame + FfmpegDecoder.FrameFormat) = FfmpegDecoder.SampleFormatS16;
-            FfmpegDecoder.av_channel_layout_default(_frame + FfmpegDecoder.FrameChannelLayout, 1);
-            if (av_frame_get_buffer(_frame, 0) < 0 || !CreateResampler(rate))
+            FfmpegDecoder.av_channel_layout_default(_frame + FfmpegDecoder.FrameChannelLayout, channels);
+            if (av_frame_get_buffer(_frame, 0) < 0 || (channels == 1 && !CreateResampler(rate)))
             {
                 throw new InvalidOperationException($"FFmpeg could not set up the {codec} encoder's buffers.");
             }
@@ -377,6 +379,18 @@ internal sealed unsafe partial class FfmpegEncoder : IDisposable
         }
     }
 
+    /// <summary>Queues interleaved s16 PCM already in the encoder's layout and sample rate.</summary>
+    public bool PushPcm(ReadOnlySpan<short> pcm)
+    {
+        if (pcm.Length % _channels != 0 || pcm.Length > QueueSamples - _queued)
+        {
+            return false;
+        }
+        pcm.CopyTo(new Span<short>(_queue + _queued, pcm.Length));
+        _queued += pcm.Length;
+        return true;
+    }
+
     /// <summary>
     /// One encoded packet into <paramref name="output"/> (raw PCM: the queued samples as s16le, as many as fit). Returns its
     /// length, 0 when no whole frame is queued, or -1 on an encoder error.
@@ -408,7 +422,8 @@ internal sealed unsafe partial class FfmpegEncoder : IDisposable
             {
                 return -1;
             }
-            if (_queued < _frameSamples)
+            int samplesPerFrame = _frameSamples * _channels;
+            if (_queued < samplesPerFrame)
             {
                 return 0;
             }
@@ -417,8 +432,8 @@ internal sealed unsafe partial class FfmpegEncoder : IDisposable
             {
                 return -1;
             }
-            new ReadOnlySpan<short>(_queue, _frameSamples).CopyTo(new Span<short>(*(short**)_frame, _frameSamples));
-            Dequeue(_frameSamples);
+            new ReadOnlySpan<short>(_queue, samplesPerFrame).CopyTo(new Span<short>(*(short**)_frame, samplesPerFrame));
+            Dequeue(samplesPerFrame);
             if (avcodec_send_frame(_context, _frame) < 0)
             {
                 return -1;

@@ -126,6 +126,7 @@ internal sealed partial class HciProxy
             ReadOnlySpan<byte> d = sig.Slice(at + 4, Math.Min(length, sig.Length - at - 4));
             if (code == 0x02 && d.Length >= 4 && BinaryPrimitives.ReadUInt16LittleEndian(d) == AvdtpPsm)
             {
+                YieldStereoToWindowsLocked(link);
                 link.AvdtpRequests[id] = BinaryPrimitives.ReadUInt16LittleEndian(d[2..]);
             }
             else if (code == 0x03 && d.Length >= 8 && BinaryPrimitives.ReadUInt16LittleEndian(d[4..]) == 0
@@ -170,6 +171,7 @@ internal sealed partial class HciProxy
             }
             else if (code == 0x02 && BinaryPrimitives.ReadUInt16LittleEndian(d) == AvdtpPsm)
             {
+                YieldStereoToWindowsLocked(link);
                 link.AvdtpIncoming.Add(BinaryPrimitives.ReadUInt16LittleEndian(d[2..]));
             }
             else
@@ -187,10 +189,13 @@ internal sealed partial class HciProxy
             link.Avdtp = new AvdtpState { SignalLocal = local, SignalRemote = remote };
             EndA2dpRestartLocked(link);
             Log.Info("a2dp", $"{link.Address:X12}: AVDTP signaling 0x{local:X4}/0x{remote:X4}");
+            RetireWindowsStereoLocked(link);
             return;
         }
+        a.MediaLocal = local;
         a.MediaRemote = remote;
         Log.Info("a2dp", $"{link.Address:X12}: AVDTP media 0x{local:X4}/0x{remote:X4}");
+        RetireWindowsStereoLocked(link);
     }
 
     // An inbound AVDTP response to our own SUSPEND or START: never reaches Windows.
@@ -339,6 +344,7 @@ internal sealed partial class HciProxy
     {
         public ushort SignalLocal;
         public ushort SignalRemote;
+        public ushort MediaLocal;
         public ushort MediaRemote;
         /// <summary>ACP SEID of the stream (the AirPods' sink endpoint).</summary>
         public byte Seid;
