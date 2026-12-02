@@ -611,9 +611,22 @@ internal sealed partial class HciProxy
                 break;
             }
             int length = options[1];
-            if ((options[0] & 0x7F) == 1 && length == 2)
+            byte type = (byte)(options[0] & 0x7F);
+            if (type == 1 && length == 2)
             {
                 mtu = BinaryPrimitives.ReadUInt16LittleEndian(options[2..]);
+            }
+            else if (type == 2 && length == 2)
+            {
+                // Standard L2CAP Flush Timeout option (e.g. AirPods 4 sends 0x001E = 30 ms); accept in Basic Mode.
+            }
+            else if (type == 4 && length == 9)
+            {
+                // Standard L2CAP Retransmission & Flow Control option; accept Basic Mode (mode == 0), reject others.
+                if (options[2] != 0)
+                {
+                    result = 1;
+                }
             }
             else if ((options[0] & 0x80) == 0)
             {

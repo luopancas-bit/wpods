@@ -3,7 +3,7 @@ namespace WPods.Service;
 /// <summary>Opt-in bridge from the virtual USB playback endpoint to WPods' own AVDTP stream.</summary>
 internal sealed class StereoPlayback(HciProxy hci) : IDisposable
 {
-    private const int IdleGraceMs = 3000;
+    private const int IdleGraceMs = 400;
     private readonly Lock _gate = new();
     private readonly SemaphoreSlim _playingChanged = new(0, 1);
     private IStereoPacketizer? _encoder;
