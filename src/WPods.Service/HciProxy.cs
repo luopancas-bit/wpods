@@ -1418,7 +1418,7 @@ internal sealed partial class HciProxy
         }
         else if (link.OwnAvrcp is { } ownAvrcp && cid == ownAvrcp.LocalCid)
         {
-            // Ignore unsolicited AVCTP queries on our volume-only AVRCP channel.
+            OnOwnAvrcpFrameLocked(link, ownAvrcp, pdu.AsSpan(4));
         }
         else
         {
@@ -1983,6 +1983,7 @@ internal sealed partial class HciProxy
         public int AvrcpPendingLabel = -1;
         public byte NextAvrcpLabel = 12;
         public bool AvrcpVolumeAccepted;
+        public int AvrcpLastActual = -1;
         /// <summary>The A2DP stream is held for our voice link; the rest of a dropped media PDU is dropped too.</summary>
         public bool A2dpHeld;
         /// <summary>The hold only restarts the stream after the AirPods' mic stopped: released once SUSPEND is done.</summary>

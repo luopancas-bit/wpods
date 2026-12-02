@@ -67,6 +67,15 @@ internal sealed partial class HciProxy
             NoteWindowsRfcommLocked(link, data);
             return false;
         }
+        if (link.OwnAvrcp is null && link.AvrcpRemoteCid != 0 && cid == link.AvrcpRemoteCid && link.StereoMedia is not null
+            && data.Length >= 14 && (data[0] & 0x0E) == 0 && data[1] == 0x11 && data[2] == 0x0E
+            && data[5] == 0x00 && data[9] == 0x50)
+        {
+            // Windows' own SetAbsoluteVolume comes from its hidden native A2DP endpoint, not the WPods Stereo slider:
+            // keep it from overriding the headset volume while WPods streams.
+            Log.Info("stereo", $"{link.Address:X12}: Windows AVRCP SetAbsoluteVolume {data[13] & 0x7F}/127 suppressed");
+            return true;
+        }
         if (link.Avdtp is not { } a)
         {
             return false;

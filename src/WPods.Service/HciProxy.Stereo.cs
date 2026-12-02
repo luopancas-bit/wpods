@@ -468,6 +468,34 @@ internal sealed partial class HciProxy
         }
     }
 
+    private void OnOwnAvrcpFrameLocked(Link link, StereoL2capChannel channel, ReadOnlySpan<byte> frame)
+    {
+        // Single-packet AVCTP command (C/R = 0) on our volume-only channel: answer so the headset never waits on us.
+        if (frame.Length < 6 || (frame[0] & 0x0C) != 0 || (frame[0] & 0x02) != 0 || channel.RemoteCid == 0)
+        {
+            return;
+        }
+        byte[] reply = frame.ToArray();
+        reply[0] = (byte)((frame[0] & 0xF0) | 0x02);  // Same label, response.
+        if (frame[1] != 0x11 || frame[2] != 0x0E)
+        {
+            reply[0] |= 0x01;                          // Invalid profile identifier.
+            reply = reply[..3];
+        }
+        else
+        {
+            byte opcode = frame[5];
+            reply[3] = opcode == 0x7C ? (byte)0x09 : (byte)0x08; // PASS THROUGH: ACCEPTED; anything else: NOT IMPLEMENTED.
+        }
+        try
+        {
+            SendL2capLocked(link, channel.RemoteCid, reply);
+        }
+        catch (InvalidOperationException)
+        {
+        }
+    }
+
     internal bool TrySetStereoHardwareVolume(ulong address, byte volume)
     {
         lock (_gate)
@@ -545,6 +573,7 @@ internal sealed partial class HciProxy
         byte actual = l2data.Length >= 14 ? (byte)(l2data[13] & 0x7F) : (byte)0;
         if (accepted != was || !accepted)
         {
+            link.AvrcpLastActual = actual;
             Log.Info("stereo", $"{link.Address:X12}: AVRCP SetAbsoluteVolume {(accepted ? $"accepted ({actual}/127)" : $"rejected (ctype 0x{ctype:X2})")}");
         }
     }

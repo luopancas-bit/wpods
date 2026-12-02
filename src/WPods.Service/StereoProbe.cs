@@ -25,7 +25,7 @@ internal sealed class StereoProbe(
 
     internal static readonly byte[] Device =
     [
-        18, 1, 0x10, 1, 0, 0, 0, 64, 0x09, 0x12, 1, 0, 0, 1, 1, 2, 3, 1,
+        18, 1, 0x10, 1, 0, 0, 0, 64, 0x09, 0x12, 1, 0, 0, 2, 1, 2, 3, 1,
     ];
 
     internal static readonly byte[] Config =
@@ -34,7 +34,7 @@ internal sealed class StereoProbe(
         9, 4, 0, 0, 0, 1, 1, 0, 0,                           // AudioControl interface.
         9, 0x24, 1, 0, 1, 40, 0, 1, 1,                      // UAC1 header (wTotalLength = 9+12+10+9 = 40) and AS interface 1.
         12, 0x24, 2, 1, 1, 1, 0, 2, 3, 0, 0, 0,             // Input terminal 1: USB streaming, stereo L+R.
-        10, 0x24, 6, 2, 1, 1, 0x03, 0x00, 0x00, 0,          // Feature unit 2: source IT 1, master mute + volume.
+        10, 0x24, 6, 2, 1, 1, 0x01, 0x02, 0x02, 0,          // Feature unit 2: source IT 1, master mute + L/R volume.
         9, 0x24, 3, 3, 1, 3, 0, 2, 4,                       // Output terminal 3: Speaker, fed by FU 2.
         9, 4, 1, 0, 0, 1, 2, 0, 0,                           // Zero-bandwidth alternate setting.
         9, 4, 1, 1, 1, 1, 2, 0, 0,                           // Playback alternate setting.
@@ -290,6 +290,7 @@ internal sealed class StereoProbe(
             case (0x80 or 0x81 or 0x82, 0):
                 return ([0, 0], 0);
             default:
+                WriteLog($"control stall: rt=0x{type:X2} req=0x{request:X2} v=0x{value:X4} i=0x{index:X4}");
                 return ([], UsbIp.EPIPE);
         }
     }

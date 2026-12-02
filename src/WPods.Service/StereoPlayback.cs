@@ -171,9 +171,17 @@ internal sealed class StereoPlayback(HciProxy hci) : IDisposable
             try
             {
                 long idleSince = 0;
+                bool wasPlaying = usb.Playing;
                 while (hci.CanWriteStereoMedia(media) && usb.SampleRate == sampleRate)
                 {
                     FlushPendingHardwareVolume(address);
+                    bool playingNow = usb.Playing;
+                    if (playingNow && !wasPlaying)
+                    {
+                        // Resume: re-assert the headset volume in case anything else changed it while paused.
+                        SyncHardwareVolume(address, usb.AvrcpVolume, force: true);
+                    }
+                    wasPlaying = playingNow;
                     if (usb.Playing)
                     {
                         idleSince = 0;
