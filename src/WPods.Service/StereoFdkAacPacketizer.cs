@@ -37,9 +37,13 @@ internal sealed unsafe class StereoFdkAacPacketizer : IStereoPacketizer
     private readonly delegate* unmanaged[Cdecl]<nint, uint, uint, int> _setParam;
     private readonly delegate* unmanaged[Cdecl]<nint, AacEncBufDesc*, AacEncBufDesc*, AacEncInArgs*, AacEncOutArgs*, int> _encode;
     private readonly Action<ReadOnlyMemory<byte>> _onPacket;
+    private readonly Action<ReadOnlyMemory<byte>[], int>? _onPacketBatch;
     private readonly int _maxPayloadBytes;
     private readonly byte[] _pcmBuffer = new byte[FramePcmBytes];
+    private readonly byte[] _latmBuffer = new byte[4096];
     private readonly byte[] _packet = new byte[MaxPacketBytes];
+    private readonly byte[] _packet2 = new byte[MaxPacketBytes];
+    private readonly ReadOnlyMemory<byte>[] _batch = new ReadOnlyMemory<byte>[2];
     private nint _handle;
     private int _pcmFill;
     private ushort _sequence;
@@ -48,7 +52,12 @@ internal sealed unsafe class StereoFdkAacPacketizer : IStereoPacketizer
 
     public int Bitrate { get; }
 
-    public static StereoFdkAacPacketizer? TryCreate(int sampleRate, int maxBitrate, int peerMtu, Action<ReadOnlyMemory<byte>> onPacket)
+    public static StereoFdkAacPacketizer? TryCreate(
+        int sampleRate,
+        int maxBitrate,
+        int peerMtu,
+        Action<ReadOnlyMemory<byte>> onPacket,
+        Action<ReadOnlyMemory<byte>[], int>? onPacketBatch = null)
     {
         nint lib = 0;
         string baseDir = AppContext.BaseDirectory;
@@ -66,7 +75,7 @@ internal sealed unsafe class StereoFdkAacPacketizer : IStereoPacketizer
         }
         try
         {
-            return new StereoFdkAacPacketizer(lib, sampleRate, maxBitrate, peerMtu, onPacket);
+            return new StereoFdkAacPacketizer(lib, sampleRate, maxBitrate, peerMtu, onPacket, onPacketBatch);
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
@@ -76,10 +85,17 @@ internal sealed unsafe class StereoFdkAacPacketizer : IStereoPacketizer
         }
     }
 
-    private StereoFdkAacPacketizer(nint lib, int sampleRate, int maxBitrate, int peerMtu, Action<ReadOnlyMemory<byte>> onPacket)
+    private StereoFdkAacPacketizer(
+        nint lib,
+        int sampleRate,
+        int maxBitrate,
+        int peerMtu,
+        Action<ReadOnlyMemory<byte>> onPacket,
+        Action<ReadOnlyMemory<byte>[], int>? onPacketBatch)
     {
         _lib = lib;
         _onPacket = onPacket;
+        _onPacketBatch = onPacketBatch;
         _maxPayloadBytes = Math.Min(MaxPacketBytes, peerMtu);
         Bitrate = maxBitrate > 0 ? Math.Min(maxBitrate, 256000) : 256000;
         _open = (delegate* unmanaged[Cdecl]<nint*, uint, uint, int>)NativeLibrary.GetExport(lib, "aacEncOpen");
@@ -139,8 +155,9 @@ internal sealed unsafe class StereoFdkAacPacketizer : IStereoPacketizer
 
     private void EncodeFrame()
     {
+        int written;
         fixed (byte* inPtr = _pcmBuffer)
-        fixed (byte* outPtr = _packet)
+        fixed (byte* outPtr = _latmBuffer)
         {
             void* inBuf = inPtr;
             int inId = InAudioData;
@@ -148,28 +165,62 @@ internal sealed unsafe class StereoFdkAacPacketizer : IStereoPacketizer
             int inElem = sizeof(short);
             var inDesc = new AacEncBufDesc { NumBufs = 1, Bufs = &inBuf, BufferIdentifiers = &inId, BufSizes = &inSize, BufElSizes = &inElem };
 
-            void* outBuf = outPtr + RtpHeaderBytes;
+            void* outBuf = outPtr;
             int outId = OutBitstreamData;
-            int outSize = _maxPayloadBytes - RtpHeaderBytes;
+            int outSize = _latmBuffer.Length;
             int outElem = 1;
             var outDesc = new AacEncBufDesc { NumBufs = 1, Bufs = &outBuf, BufferIdentifiers = &outId, BufSizes = &outSize, BufElSizes = &outElem };
 
             var inArgs = new AacEncInArgs { NumInSamples = SamplesPerFrame * Channels, NumAncBytes = 0 };
             AacEncOutArgs outArgs = default;
             Check(_encode(_handle, &inDesc, &outDesc, &inArgs, &outArgs), "aacEncEncode");
-            if (outArgs.NumOutBytes <= 0)
-            {
-                return;
-            }
-
-            _packet[0] = 0x80;
-            _packet[1] = 0xE0; // Marker = 1, PT = 96.
-            BinaryPrimitives.WriteUInt16BigEndian(_packet.AsSpan(2), _sequence++);
-            BinaryPrimitives.WriteUInt32BigEndian(_packet.AsSpan(4), _timestamp);
-            BinaryPrimitives.WriteUInt32BigEndian(_packet.AsSpan(8), 1);
-            _timestamp += SamplesPerFrame;
-            _onPacket(_packet.AsMemory(0, RtpHeaderBytes + outArgs.NumOutBytes));
+            written = outArgs.NumOutBytes;
         }
+        if (written <= 0)
+        {
+            return;
+        }
+
+        int maxChunk = _maxPayloadBytes - RtpHeaderBytes;
+        uint ts = _timestamp;
+        _timestamp += SamplesPerFrame;
+
+        if (written <= maxChunk)
+        {
+            WriteRtpPacket(_packet, last: true, ts, _latmBuffer.AsSpan(0, written));
+            _onPacket(_packet.AsMemory(0, RtpHeaderBytes + written));
+            return;
+        }
+
+        if (_onPacketBatch is not null && written <= maxChunk * 2)
+        {
+            int chunk1 = maxChunk;
+            int chunk2 = written - maxChunk;
+            WriteRtpPacket(_packet, last: false, ts, _latmBuffer.AsSpan(0, chunk1));
+            WriteRtpPacket(_packet2, last: true, ts, _latmBuffer.AsSpan(chunk1, chunk2));
+            _batch[0] = _packet.AsMemory(0, RtpHeaderBytes + chunk1);
+            _batch[1] = _packet2.AsMemory(0, RtpHeaderBytes + chunk2);
+            _onPacketBatch(_batch, 2);
+            return;
+        }
+
+        for (int offset = 0; offset < written; offset += maxChunk)
+        {
+            int chunk = Math.Min(maxChunk, written - offset);
+            bool last = offset + chunk == written;
+            WriteRtpPacket(_packet, last, ts, _latmBuffer.AsSpan(offset, chunk));
+            _onPacket(_packet.AsMemory(0, RtpHeaderBytes + chunk));
+        }
+    }
+
+    private void WriteRtpPacket(byte[] dst, bool last, uint ts, ReadOnlySpan<byte> payload)
+    {
+        dst[0] = 0x80;
+        dst[1] = last ? (byte)0xE0 : (byte)0x60;
+        BinaryPrimitives.WriteUInt16BigEndian(dst.AsSpan(2), _sequence++);
+        BinaryPrimitives.WriteUInt32BigEndian(dst.AsSpan(4), ts);
+        BinaryPrimitives.WriteUInt32BigEndian(dst.AsSpan(8), 1);
+        payload.CopyTo(dst.AsSpan(RtpHeaderBytes));
     }
 
     public void Dispose()

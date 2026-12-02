@@ -138,7 +138,7 @@ internal sealed class StereoPlayback(HciProxy hci) : IDisposable
                 }
             };
             IStereoPacketizer? fdk = stream.Codec == StereoCodec.Aac
-                ? StereoFdkAacPacketizer.TryCreate(sampleRate, stream.Bitrate, media.PeerMtu, emit)
+                ? StereoFdkAacPacketizer.TryCreate(sampleRate, stream.Bitrate, media.PeerMtu, emit, emitBatch)
                 : null;
             using IStereoPacketizer encoder = fdk ?? (stream.Codec == StereoCodec.Aac
                 ? new StereoAacPacketizer(sampleRate, stream.Bitrate, media.PeerMtu, emit, emitBatch)
