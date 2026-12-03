@@ -12,6 +12,7 @@ internal sealed class StereoPlayback(HciProxy hci) : IDisposable
     private int _desiredAvrcpVolume = -1;
     private int _lastSentAvrcpVolume = -1;
     private long _lastAvrcpSentAt;
+    private long _lastPcmAt;
 
     public void Dispose() => _playingChanged.Dispose();
 
@@ -91,7 +92,8 @@ internal sealed class StereoPlayback(HciProxy hci) : IDisposable
         {
             try
             {
-                if (usb.Playing)
+                bool hasRecentPcm = Environment.TickCount64 - Volatile.Read(ref _lastPcmAt) < IdleGraceMs;
+                if (usb.Playing && hasRecentPcm)
                 {
                     await PlayAsync(usb, address, stop).ConfigureAwait(false);
                     lastFailure = null;
@@ -167,10 +169,10 @@ internal sealed class StereoPlayback(HciProxy hci) : IDisposable
                 _ => stream.Codec.ToString(),
             };
             Log.Info("stereo", $"AVDTP streaming ({codecLabel}, {sampleRate} Hz), MTU {media.PeerMtu}");
+            Volatile.Write(ref _lastPcmAt, Environment.TickCount64);
             _ = SyncAvrcpOnStartAsync(address, usb, stop);
             try
             {
-                long idleSince = 0;
                 bool wasPlaying = usb.Playing;
                 while (hci.CanWriteStereoMedia(media) && usb.SampleRate == sampleRate)
                 {
@@ -182,21 +184,9 @@ internal sealed class StereoPlayback(HciProxy hci) : IDisposable
                         SyncHardwareVolume(address, usb.AvrcpVolume, force: true);
                     }
                     wasPlaying = playingNow;
-                    if (usb.Playing)
+                    if (Environment.TickCount64 - Volatile.Read(ref _lastPcmAt) >= IdleGraceMs)
                     {
-                        idleSince = 0;
-                    }
-                    else
-                    {
-                        long now = Environment.TickCount64;
-                        if (idleSince == 0)
-                        {
-                            idleSince = now;
-                        }
-                        else if (now - idleSince >= IdleGraceMs)
-                        {
-                            break;
-                        }
+                        break;
                     }
                     await _playingChanged.WaitAsync(50, stop).ConfigureAwait(false);
                 }
@@ -296,9 +286,24 @@ internal sealed class StereoPlayback(HciProxy hci) : IDisposable
 
     private void OnPcm(ReadOnlySpan<byte> pcm)
     {
+        long now = Environment.TickCount64;
+        long prev = Volatile.Read(ref _lastPcmAt);
+        Volatile.Write(ref _lastPcmAt, now);
+        bool wake = false;
         lock (_gate)
         {
-            _encoder?.Push(pcm);
+            if (_encoder is { } encoder)
+            {
+                encoder.Push(pcm);
+            }
+            else if (now - prev >= 100)
+            {
+                wake = true;
+            }
+        }
+        if (wake)
+        {
+            SignalPlayingChanged();
         }
     }
 }
