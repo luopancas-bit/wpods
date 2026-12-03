@@ -289,6 +289,8 @@ internal sealed class StereoProbe(
                 return ([index == 1 ? _alternate : (byte)0], 0);
             case (0x80 or 0x81 or 0x82, 0):
                 return ([0, 0], 0);
+            case (0 or 1 or 2, 1 or 3):
+                return ([], 0);
             default:
                 WriteLog($"control stall: rt=0x{type:X2} req=0x{request:X2} v=0x{value:X4} i=0x{index:X4}");
                 return ([], UsbIp.EPIPE);
