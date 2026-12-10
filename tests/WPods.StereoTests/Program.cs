@@ -175,6 +175,39 @@ Run("AVDTP falls back to SBC Joint Stereo bitpool 53 when AAC is absent", () =>
         throw new Exception($"Unexpected SBC config: {(configured is null ? "null" : Convert.ToHexString(configured))}");
 });
 
+Run("HciProxy WaitTake waits for complete multi-chunk ACL packet before returning to Windows", () =>
+{
+    var proxy = new HciProxy();
+    // Simulate HCI_Reset Command Complete so _aclFramed becomes true.
+    proxy.FeedEvents([0x0E, 0x04, 0x01, 0x03, 0x0C, 0x00], complete: true);
+    // Build a 100-byte ACL packet (handle 0x000D, PB=0b10, payload length 96 -> total 100 bytes).
+    var pkt = new byte[100];
+    BinaryPrimitives.WriteUInt16LittleEndian(pkt.AsSpan(0), 0x200D);
+    BinaryPrimitives.WriteUInt16LittleEndian(pkt.AsSpan(2), 96);
+    for (int i = 4; i < pkt.Length; i++) pkt[i] = (byte)(i & 0xFF);
+
+    int got = 0;
+    bool ended = false;
+    var dest = new byte[1025];
+    var cancel = false;
+    var reader = Task.Run(() => { got = proxy.WaitTake(false, dest, () => cancel, out ended); });
+
+    // Feed first 64 bytes (partial packet) -> WaitTake must NOT return yet.
+    proxy.FeedAcl(pkt.AsSpan(0, 64));
+    if (reader.Wait(60))
+        throw new Exception($"WaitTake returned partial ACL packet early ({got} bytes)");
+
+    // Feed remaining 36 bytes -> WaitTake must return all 100 bytes atomically with ended=true.
+    proxy.FeedAcl(pkt.AsSpan(64, 36));
+    if (!reader.Wait(1000))
+    {
+        cancel = true;
+        throw new Exception("WaitTake did not complete after full ACL packet arrived");
+    }
+    if (got != 100 || !ended || !dest.AsSpan(0, 100).SequenceEqual(pkt))
+        throw new Exception($"Expected 100-byte complete ACL packet, got {got} bytes (ended={ended})");
+});
+
 Console.WriteLine($"ALL {passed} STEREO REGRESSION TESTS PASSED!");
 
 static byte[] RecordAndAccept(byte[] req, out byte[] captured)

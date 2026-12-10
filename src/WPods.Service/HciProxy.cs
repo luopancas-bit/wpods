@@ -360,11 +360,16 @@ internal sealed partial class HciProxy
             ByteQueue queue = events ? _eventsOut : _aclOut;
             while (!cancelled())
             {
-                int copied = queue.Take(dest, out ended);
-                if (copied > 0)
+                // For ACL IN, wait until a complete packet (End marker) is queued or enough bytes fill dest,
+                // so a multi-64B USB read is never delivered to BTHUSB.SYS as a truncated ACL packet (Event 12).
+                if (events || queue.HasReady(dest.Length))
                 {
-                    Monitor.PulseAll(_gate);
-                    return copied;
+                    int copied = queue.Take(dest, out ended);
+                    if (copied > 0)
+                    {
+                        Monitor.PulseAll(_gate);
+                        return copied;
+                    }
                 }
                 Monitor.Wait(_gate, 20); // Synthetic HCI replies may also be queued by the outbound worker.
             }
@@ -508,21 +513,32 @@ internal sealed partial class HciProxy
         public int ChunkCount => _chunks.Count;
         private readonly Queue<byte[]> _chunks = new();
         private int _offset;
+        private int _totalBytes;
+        private int _endedCount;
+
+        public bool HasReady(int maxBytes) => _endedCount > 0 || _totalBytes >= maxBytes;
 
         public void Add(byte[] chunk)
         {
             if (chunk.Length > 0)
             {
                 _chunks.Enqueue(chunk);
+                _totalBytes += chunk.Length;
             }
         }
 
-        public void End() => _chunks.Enqueue([]);
+        public void End()
+        {
+            _chunks.Enqueue([]);
+            _endedCount++;
+        }
 
         public void Clear()
         {
             _chunks.Clear();
             _offset = 0;
+            _totalBytes = 0;
+            _endedCount = 0;
         }
 
         /// <summary>Puts bytes of a cancelled <see cref="Take"/> back in front, with the packet end it passed.</summary>
@@ -534,10 +550,15 @@ internal sealed partial class HciProxy
                 rest.Add(rest.Count == 0 && _offset > 0 ? c[_offset..] : c);
             }
             _offset = 0;
-            _chunks.Enqueue(data);
+            if (data.Length > 0)
+            {
+                _chunks.Enqueue(data);
+                _totalBytes += data.Length;
+            }
             if (ended)
             {
                 _chunks.Enqueue([]);
+                _endedCount++;
             }
             foreach (byte[] c in rest)
             {
@@ -555,6 +576,7 @@ internal sealed partial class HciProxy
                 if (c.Length == 0)
                 {
                     _chunks.Dequeue();
+                    _endedCount--;
                     if (n > 0)
                     {
                         ended = true;
@@ -566,6 +588,7 @@ internal sealed partial class HciProxy
                 c.AsSpan(_offset, k).CopyTo(dest[n..]);
                 n += k;
                 _offset += k;
+                _totalBytes -= k;
                 if (_offset == c.Length)
                 {
                     _chunks.Dequeue();
